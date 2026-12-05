@@ -81,7 +81,7 @@ func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() boo
 
 func TestParseConfigAndDriverRegistry(t *testing.T) {
 	dir := t.TempDir()
-	dsn := fmt.Sprintf("quasar://%s?node-id=evo&listen=127.0.0.1:0&peers=evo@127.0.0.1:2380,dgx@127.0.0.1:2381,van@127.0.0.1:2382&quorum=2&heartbeat-interval=100ms&lease-timeout=300ms", dir)
+	dsn := fmt.Sprintf("quasar://%s?node-id=node-1&listen=127.0.0.1:0&peers=node-1@127.0.0.1:2380,node-2@127.0.0.1:2381,node-3@127.0.0.1:2382&quorum=2&heartbeat-interval=100ms&lease-timeout=300ms", dir)
 	cfg := &drivers.Config{
 		Endpoint:       dsn,
 		Scheme:         "quasar",
@@ -90,7 +90,7 @@ func TestParseConfigAndDriverRegistry(t *testing.T) {
 	qcfg, err := parseConfig(cfg)
 	noErr(t, err)
 	expEqual(t, dir, qcfg.DataDir)
-	expEqual(t, "evo", qcfg.NodeID)
+	expEqual(t, "node-1", qcfg.NodeID)
 	expEqual(t, "127.0.0.1:0", qcfg.ListenAddr)
 	expEqual(t, "127.0.0.1:2380", qcfg.AdvertiseAddr)
 	expEqual(t, 3, len(qcfg.Peers))
@@ -444,7 +444,7 @@ type testCluster struct {
 
 func startThreeNodeCluster(t *testing.T) *testCluster {
 	t.Helper()
-	ids := []string{"dgx", "evo", "van"}
+	ids := []string{"node-1", "node-2", "node-3"}
 	addrs := []string{freeLocalAddr(t), freeLocalAddr(t), freeLocalAddr(t)}
 	dirs := []string{t.TempDir(), t.TempDir(), t.TempDir()}
 	peers := make([]PeerInfo, 3)
@@ -473,11 +473,11 @@ func startThreeNodeCluster(t *testing.T) *testCluster {
 		}
 	})
 
-	// Wait until all 3 nodes have quorum and agree on deterministic writer "dgx".
-	waitUntil(t, 5*time.Second, "all 3 nodes form quorum with writer dgx", func() bool {
+	// Wait until all 3 nodes have quorum and agree on deterministic writer "node-1".
+	waitUntil(t, 5*time.Second, "all 3 nodes form quorum with writer node-1", func() bool {
 		for _, n := range tc.nodes {
 			_, writer, hasQuorum, _, _ := n.ClusterStatus()
-			if !hasQuorum || writer != "dgx" {
+			if !hasQuorum || writer != "node-1" {
 				return false
 			}
 		}
@@ -526,31 +526,31 @@ func TestThreeNodeQuasarFailoverAndCatchUp(t *testing.T) {
 	tc := startThreeNodeCluster(t)
 	ctx := t.Context()
 
-	// Start a watch on follower van (index 2) to confirm replicated watch delivery.
+	// Start a watch on follower node-3 (index 2) to confirm replicated watch delivery.
 	wctx, wcancel := context.WithCancel(ctx)
 	defer wcancel()
-	vanWatch := tc.nodes[2].Watch(wctx, 1)
-	<-vanWatch.Eventc // consume initial empty batch
+	node3Watch := tc.nodes[2].Watch(wctx, 1)
+	<-node3Watch.Eventc // consume initial empty batch
 
-	// 1. Write on pinned writer (dgx) AND via follower forwarding (evo & van).
-	rev1, err := tc.nodes[0].Create(ctx, "/cluster/k1", []byte("from-dgx"), 0)
+	// 1. Write on pinned writer (node-1) AND via follower forwarding (node-2 & node-3).
+	rev1, err := tc.nodes[0].Create(ctx, "/cluster/k1", []byte("from-node-1"), 0)
 	noErr(t, err)
 	expEqual(t, int64(1), rev1)
 
-	rev2, err := tc.nodes[1].Create(ctx, "/cluster/k2", []byte("forwarded-from-evo"), 0)
+	rev2, err := tc.nodes[1].Create(ctx, "/cluster/k2", []byte("forwarded-from-node-2"), 0)
 	noErr(t, err)
 	expEqual(t, int64(2), rev2)
 
-	rev3, err := tc.nodes[2].Create(ctx, "/cluster/k3", []byte("forwarded-from-van"), 0)
+	rev3, err := tc.nodes[2].Create(ctx, "/cluster/k3", []byte("forwarded-from-node-3"), 0)
 	noErr(t, err)
 	expEqual(t, int64(3), rev3)
 
 	// Verify all 3 nodes converge and serve identical linearizable reads.
 	for i, n := range tc.nodes {
 		for _, pair := range [][2]string{
-			{"/cluster/k1", "from-dgx"},
-			{"/cluster/k2", "forwarded-from-evo"},
-			{"/cluster/k3", "forwarded-from-van"},
+			{"/cluster/k1", "from-node-1"},
+			{"/cluster/k2", "forwarded-from-node-2"},
+			{"/cluster/k3", "forwarded-from-node-3"},
 		} {
 			_, kv, err := n.Get(ctx, pair[0], 0, false)
 			noErr(t, err)
@@ -560,36 +560,36 @@ func TestThreeNodeQuasarFailoverAndCatchUp(t *testing.T) {
 		}
 	}
 
-	// Verify follower watch on van received replicated events.
+	// Verify follower watch on node-3 received replicated events.
 	seen := map[string]bool{}
 	watchDeadline := time.After(2 * time.Second)
 	for len(seen) < 3 {
 		select {
-		case batch := <-vanWatch.Eventc:
+		case batch := <-node3Watch.Eventc:
 			for _, ev := range batch.Events {
 				seen[ev.KV.Key] = true
 			}
 		case <-watchDeadline:
-			t.Fatalf("van watcher only saw %v, expected 3 keys", seen)
+			t.Fatalf("node-3 watcher only saw %v, expected 3 keys", seen)
 		}
 	}
 
-	// 2. KILL node 0 (dgx — the active Quasar writer!) to test N-1 failover.
+	// 2. KILL node 0 (node-1 — the active Quasar writer!) to test N-1 failover.
 	tc.killNode(0)
 
-	// Wait for evo & van to fail over writer-pinning to "evo" with 2/3 quorum.
-	waitUntil(t, 3*time.Second, "evo and van elect evo as writer with 2/3 quorum", func() bool {
+	// Wait for node-2 & node-3 to fail over writer-pinning to "node-2" with 2/3 quorum.
+	waitUntil(t, 3*time.Second, "node-2 and node-3 elect node-2 as writer with 2/3 quorum", func() bool {
 		_, w1, q1, _, _ := tc.nodes[1].ClusterStatus()
 		_, w2, q2, _, _ := tc.nodes[2].ClusterStatus()
-		return q1 && q2 && w1 == "evo" && w2 == "evo"
+		return q1 && q2 && w1 == "node-2" && w2 == "node-2"
 	})
 
-	// 3. Writes & updates MUST continue with 2/3 quorum (both direct on evo and forwarded from van).
-	rev4, err := tc.nodes[1].Create(ctx, "/cluster/after-failover-1", []byte("evo-wrote"), 0)
+	// 3. Writes & updates MUST continue with 2/3 quorum (both direct on node-2 and forwarded from node-3).
+	rev4, err := tc.nodes[1].Create(ctx, "/cluster/after-failover-1", []byte("node-2-wrote"), 0)
 	noErr(t, err)
 	expEqual(t, int64(4), rev4)
 
-	rev5, err := tc.nodes[2].Create(ctx, "/cluster/after-failover-2", []byte("van-forwarded"), 0)
+	rev5, err := tc.nodes[2].Create(ctx, "/cluster/after-failover-2", []byte("node-3-forwarded"), 0)
 	noErr(t, err)
 	expEqual(t, int64(5), rev5)
 
@@ -603,33 +603,33 @@ func TestThreeNodeQuasarFailoverAndCatchUp(t *testing.T) {
 	for _, idx := range []int{1, 2} {
 		_, kv, err := tc.nodes[idx].Get(ctx, "/cluster/after-failover-2", 0, false)
 		noErr(t, err)
-		expEqual(t, "van-forwarded", string(kv.Value))
+		expEqual(t, "node-3-forwarded", string(kv.Value))
 		_, k1, err := tc.nodes[idx].Get(ctx, "/cluster/k1", 0, false)
 		noErr(t, err)
 		expEqual(t, "updated-during-failover", string(k1.Value))
 	}
 
-	// 4. RESTART killed node 0 (dgx) from its data-dir and verify automatic delta catch-up!
+	// 4. RESTART killed node 0 (node-1) from its data-dir and verify automatic delta catch-up!
 	tc.startNode(0)
 
-	waitUntil(t, 5*time.Second, "restarted dgx catches up to rev 6", func() bool {
+	waitUntil(t, 5*time.Second, "restarted node-1 catches up to rev 6", func() bool {
 		r, _ := tc.nodes[0].CurrentRevision(ctx)
 		_, w, q, _, _ := tc.nodes[0].ClusterStatus()
-		return q && r == 6 && w == "dgx"
+		return q && r == 6 && w == "node-1"
 	})
 
-	// Verify dgx has every key committed while it was down.
+	// Verify node-1 has every key committed while it was down.
 	for _, pair := range [][2]string{
 		{"/cluster/k1", "updated-during-failover"},
-		{"/cluster/k2", "forwarded-from-evo"},
-		{"/cluster/k3", "forwarded-from-van"},
-		{"/cluster/after-failover-1", "evo-wrote"},
-		{"/cluster/after-failover-2", "van-forwarded"},
+		{"/cluster/k2", "forwarded-from-node-2"},
+		{"/cluster/k3", "forwarded-from-node-3"},
+		{"/cluster/after-failover-1", "node-2-wrote"},
+		{"/cluster/after-failover-2", "node-3-forwarded"},
 	} {
 		_, kv, err := tc.nodes[0].Get(ctx, pair[0], 0, false)
 		noErr(t, err)
 		if kv == nil || string(kv.Value) != pair[1] {
-			t.Fatalf("rejoined dgx read %s = %+v, want %q", pair[0], kv, pair[1])
+			t.Fatalf("rejoined node-1 read %s = %+v, want %q", pair[0], kv, pair[1])
 		}
 	}
 
@@ -646,9 +646,9 @@ func TestThreeNodeQuasarFailoverAndCatchUp(t *testing.T) {
 		}
 	}
 
-	// 6. Test post-compaction snapshot catch-up: kill van, write + compact on {dgx, evo}, restart van.
+	// 6. Test post-compaction snapshot catch-up: kill node-3, write + compact on {node-1, node-2}, restart node-3.
 	tc.killNode(2)
-	waitUntil(t, 3*time.Second, "dgx and evo keep quorum after van down", func() bool {
+	waitUntil(t, 3*time.Second, "node-1 and node-2 keep quorum after node-3 down", func() bool {
 		_, _, q0, _, _ := tc.nodes[0].ClusterStatus()
 		_, _, q1, _, _ := tc.nodes[1].ClusterStatus()
 		return q0 && q1
@@ -663,9 +663,9 @@ func TestThreeNodeQuasarFailoverAndCatchUp(t *testing.T) {
 	noErr(t, err)
 	expEqual(t, int64(9), rev9)
 
-	// Restart van (stuck at rev=7 < compactRev=8) -> must catch up via full ZAP snapshot!
+	// Restart node-3 (stuck at rev=7 < compactRev=8) -> must catch up via full ZAP snapshot!
 	tc.startNode(2)
-	waitUntil(t, 5*time.Second, "restarted van catches up via snapshot to rev 9", func() bool {
+	waitUntil(t, 5*time.Second, "restarted node-3 catches up via snapshot to rev 9", func() bool {
 		r, _ := tc.nodes[2].CurrentRevision(ctx)
 		return r == 9
 	})
@@ -683,11 +683,11 @@ func TestQuorumLeaseFencingRejectsMinorityWrites(t *testing.T) {
 	_, err := tc.nodes[0].Create(ctx, "/fence/ok", []byte("quorum"), 0)
 	noErr(t, err)
 
-	// Kill 2 of 3 nodes -> remaining node (van) has 1/3 < quorum(2).
+	// Kill 2 of 3 nodes -> remaining node (node-3) has 1/3 < quorum(2).
 	tc.killNode(0)
 	tc.killNode(1)
 
-	waitUntil(t, 3*time.Second, "isolated van loses quorum", func() bool {
+	waitUntil(t, 3*time.Second, "isolated node-3 loses quorum", func() bool {
 		_, _, hasQuorum, _, _ := tc.nodes[2].ClusterStatus()
 		return !hasQuorum
 	})

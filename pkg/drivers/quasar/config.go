@@ -47,8 +47,8 @@ type Config struct {
 //
 // DSN format:
 //
-//	quasar://data-dir?node-id=evo&listen=0.0.0.0:2380&peers=evo@10.0.0.57:2380,dgx@10.0.0.19:2380,van@10.0.0.235:2380&quorum=2
-//	quasar:///var/lib/kine-quasar?node-id=evo&listen=0.0.0.0:2380&peers=...
+//	quasar://data-dir?node-id=node-1&listen=0.0.0.0:2380&peers=node-1@192.0.2.1:2380,node-2@192.0.2.2:2380,node-3@192.0.2.3:2380&quorum=2
+//	quasar:///var/lib/kine-quasar?node-id=node-1&listen=0.0.0.0:2380&peers=...
 func parseConfig(cfg *drivers.Config) (*Config, error) {
 	dataDir, rawQuery, _ := strings.Cut(cfg.DataSourceName, "?")
 	q, err := url.ParseQuery(rawQuery)
