@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -38,9 +37,21 @@ type zapTransport struct {
 	reqSeq atomic.Uint32
 }
 
+const (
+	peerPoolSize      = 32
+	maxPoolIdle       = 20 * time.Second
+	serverIdleTimeout = 60 * time.Second
+)
+
+type pooledConn struct {
+	conn     net.Conn
+	br       *bufio.Reader
+	lastUsed time.Time
+}
+
 type peerConnPool struct {
 	addr string
-	idle chan net.Conn
+	idle chan *pooledConn
 }
 
 func newZAPTransport(listenAddr string, serverTLS, clientTLS *tls.Config, rpcTimeout time.Duration, handler zapHandler) (*zapTransport, error) {
@@ -125,7 +136,7 @@ func (t *zapTransport) serveConn(conn net.Conn) {
 	br := bufio.NewReaderSize(conn, 64*1024)
 	for {
 		// Idle timeout so abandoned sockets clean up automatically.
-		_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+		_ = conn.SetReadDeadline(time.Now().Add(serverIdleTimeout))
 		req, _, err := readFrame(br)
 		if err != nil {
 			return
@@ -147,7 +158,7 @@ func (t *zapTransport) getPool(addr string) *peerConnPool {
 	if !ok {
 		p = &peerConnPool{
 			addr: addr,
-			idle: make(chan net.Conn, 4),
+			idle: make(chan *pooledConn, peerPoolSize),
 		}
 		t.pools[addr] = p
 	}
@@ -183,6 +194,10 @@ func (t *zapTransport) Call(ctx context.Context, addr string, msgType uint8, pay
 	default:
 	}
 
+	if err := ctx.Err(); err != nil {
+		return zapFrame{}, err
+	}
+
 	deadline, hasDeadline := ctx.Deadline()
 	if !hasDeadline {
 		deadline = time.Now().Add(t.rpcTimeout)
@@ -200,53 +215,72 @@ func (t *zapTransport) Call(ctx context.Context, addr string, msgType uint8, pay
 
 	pool := t.getPool(addr)
 	for attempt := 0; attempt < 2; attempt++ {
-		var conn net.Conn
-		var fromPool bool
-		select {
-		case conn = <-pool.idle:
-			fromPool = true
-		default:
+		if err := ctx.Err(); err != nil {
+			return zapFrame{}, err
 		}
-		if conn == nil {
-			var err error
-			conn, err = t.dial(ctx, addr)
+
+		var pc *pooledConn
+		var fromPool bool
+		for pc == nil {
+			select {
+			case cand := <-pool.idle:
+				if time.Since(cand.lastUsed) > maxPoolIdle {
+					_ = cand.conn.Close()
+					continue
+				}
+				pc = cand
+				fromPool = true
+			default:
+				goto dialFresh
+			}
+		}
+	dialFresh:
+		if pc == nil {
+			conn, err := t.dial(ctx, addr)
 			if err != nil {
 				return zapFrame{}, err
 			}
+			pc = &pooledConn{
+				conn: conn,
+				br:   bufio.NewReaderSize(conn, 64*1024),
+			}
 		}
 
-		_ = conn.SetDeadline(deadline)
-		if _, err := writeFrame(conn, req); err != nil {
-			_ = conn.Close()
-			if fromPool && attempt == 0 {
+		_ = pc.conn.SetDeadline(deadline)
+		if _, err := writeFrame(pc.conn, req); err != nil {
+			_ = pc.conn.Close()
+			if fromPool && attempt == 0 && ctx.Err() == nil {
 				continue
 			}
 			return zapFrame{}, err
 		}
 
-		resp, _, err := readFrame(conn)
+		resp, _, err := readFrame(pc.br)
 		if err != nil {
-			_ = conn.Close()
-			if fromPool && attempt == 0 && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed)) {
+			_ = pc.conn.Close()
+			if fromPool && attempt == 0 && ctx.Err() == nil {
 				continue
 			}
 			return zapFrame{}, err
 		}
 
 		if resp.ReqID != reqID {
-			_ = conn.Close()
+			_ = pc.conn.Close()
 			return zapFrame{}, fmt.Errorf("quasar zap: mismatched reqID want=%d got=%d", reqID, resp.ReqID)
 		}
+
+		_ = pc.conn.SetDeadline(time.Time{})
+		pc.lastUsed = time.Now()
 
 		// Return healthy socket to idle pool (or close if pool is full or closing).
 		select {
 		case <-t.closeCh:
-			_ = conn.Close()
+			_ = pc.conn.Close()
 		default:
 			select {
-			case pool.idle <- conn:
+			case pool.idle <- pc:
 			default:
-				_ = conn.Close()
+				_ = pc.conn.Close()
 			}
 		}
 		return resp, nil
@@ -272,8 +306,8 @@ func (t *zapTransport) Close() error {
 		for _, p := range t.pools {
 			for {
 				select {
-				case c := <-p.idle:
-					_ = c.Close()
+				case pc := <-p.idle:
+					_ = pc.conn.Close()
 				default:
 					goto nextPool
 				}

@@ -64,11 +64,12 @@ func (k keyString) InRange(key, end string) bool {
 // mvccStore is the local durable MVCC storage engine backed by an append-only
 // ZAP binary framed WAL (kine.zap.log) and an in-memory B-tree index.
 type mvccStore struct {
+	commitMu        sync.Mutex
 	mu              sync.RWMutex
 	currentRevision atomic.Int64
-	compactRevision int64
-	term            uint64
-	lastEntryTerm   uint64
+	compactRevision atomic.Int64
+	term            atomic.Uint64
+	lastEntryTerm   atomic.Uint64
 
 	log  []*entry
 	keys *btree.Map[string, []*entry]
@@ -111,17 +112,19 @@ func (s *mvccStore) CurrentRevision() int64 {
 }
 
 func (s *mvccStore) Meta() (term uint64, rev int64, lastEntryTerm uint64, compactRev int64) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.term, s.currentRevision.Load(), s.lastEntryTerm, s.compactRevision
+	return s.term.Load(), s.currentRevision.Load(), s.lastEntryTerm.Load(), s.compactRevision.Load()
 }
 
 func (s *mvccStore) SetTerm(term uint64) {
-	s.mu.Lock()
-	if term > s.term {
-		s.term = term
+	for {
+		cur := s.term.Load()
+		if term <= cur {
+			return
+		}
+		if s.term.CompareAndSwap(cur, term) {
+			return
+		}
 	}
-	s.mu.Unlock()
 }
 
 func (s *mvccStore) broadcast() {
@@ -146,9 +149,7 @@ func (s *mvccStore) replaySnapshot(snap *snapshotData) error {
 }
 
 func (s *mvccStore) replayRecord(rec walRecord) error {
-	if rec.Term > s.term {
-		s.term = rec.Term
-	}
+	s.SetTerm(rec.Term)
 	switch rec.Type {
 	case msgLogEntry:
 		cur := s.currentRevision.Load()
@@ -161,7 +162,7 @@ func (s *mvccStore) replayRecord(rec walRecord) error {
 		s.applyEntryLocked(&rec)
 		return nil
 	case msgCompact:
-		if rec.CompactRevision > s.compactRevision && rec.CompactRevision <= s.currentRevision.Load() {
+		if rec.CompactRevision > s.compactRevision.Load() && rec.CompactRevision <= s.currentRevision.Load() {
 			s.applyCompactLocked(rec.CompactRevision)
 		}
 		return nil
@@ -173,12 +174,10 @@ func (s *mvccStore) replayRecord(rec walRecord) error {
 func (s *mvccStore) loadSnapshotLocked(snap *snapshotData) {
 	s.keys = btree.NewMap[string, []*entry](0)
 	s.log = nil
-	if snap.Term > s.term {
-		s.term = snap.Term
-	}
-	s.compactRevision = snap.CompactRevision
+	s.SetTerm(snap.Term)
+	s.compactRevision.Store(snap.CompactRevision)
 	s.currentRevision.Store(snap.CurrentRevision)
-	s.lastEntryTerm = snap.LastEntryTerm
+	s.lastEntryTerm.Store(snap.LastEntryTerm)
 
 	for i := range snap.FloorEntries {
 		rec := &snap.FloorEntries[i]
@@ -201,7 +200,7 @@ func (s *mvccStore) loadSnapshotLocked(snap *snapshotData) {
 		}
 		s.keys.Set(e.key, append(hist, e))
 		if e.revision == snap.CurrentRevision {
-			s.lastEntryTerm = e.term
+			s.lastEntryTerm.Store(e.term)
 		}
 	}
 }
@@ -229,7 +228,7 @@ func (s *mvccStore) prepareCreate(term uint64, key string, value []byte, lease i
 	curRev := s.currentRevision.Load()
 	latest := s.latestLocked(key)
 	if latest != nil && !latest.deleted {
-		return walRecord{}, curRev, s.lastEntryTerm, server.ErrKeyExists
+		return walRecord{}, curRev, s.lastEntryTerm.Load(), server.ErrKeyExists
 	}
 
 	nextRev := curRev + 1
@@ -244,7 +243,7 @@ func (s *mvccStore) prepareCreate(term uint64, key string, value []byte, lease i
 		Key:            key,
 		Value:          bytes.Clone(value),
 	}
-	return rec, curRev, s.lastEntryTerm, nil
+	return rec, curRev, s.lastEntryTerm.Load(), nil
 }
 
 func (s *mvccStore) prepareUpdate(term uint64, key string, value []byte, revision, lease int64) (walRecord, int64, uint64, *server.KeyValue, bool) {
@@ -254,10 +253,10 @@ func (s *mvccStore) prepareUpdate(term uint64, key string, value []byte, revisio
 	curRev := s.currentRevision.Load()
 	latest := s.latestLocked(key)
 	if latest == nil || latest.deleted {
-		return walRecord{}, curRev, s.lastEntryTerm, nil, false
+		return walRecord{}, curRev, s.lastEntryTerm.Load(), nil, false
 	}
 	if latest.revision != revision {
-		return walRecord{}, curRev, s.lastEntryTerm, latest.toKeyValue(false), false
+		return walRecord{}, curRev, s.lastEntryTerm.Load(), latest.toKeyValue(false), false
 	}
 
 	nextRev := curRev + 1
@@ -279,7 +278,7 @@ func (s *mvccStore) prepareUpdate(term uint64, key string, value []byte, revisio
 		Version:        rec.Version,
 		Lease:          rec.Lease,
 	}
-	return rec, curRev, s.lastEntryTerm, newKV, true
+	return rec, curRev, s.lastEntryTerm.Load(), newKV, true
 }
 
 func (s *mvccStore) prepareDelete(term uint64, key string, revision int64) (walRecord, int64, uint64, *server.KeyValue, bool) {
@@ -289,10 +288,10 @@ func (s *mvccStore) prepareDelete(term uint64, key string, revision int64) (walR
 	curRev := s.currentRevision.Load()
 	latest := s.latestLocked(key)
 	if latest == nil || latest.deleted {
-		return walRecord{}, curRev, s.lastEntryTerm, nil, false
+		return walRecord{}, curRev, s.lastEntryTerm.Load(), nil, false
 	}
 	if revision != 0 && latest.revision != revision {
-		return walRecord{}, curRev, s.lastEntryTerm, latest.toKeyValue(false), false
+		return walRecord{}, curRev, s.lastEntryTerm.Load(), latest.toKeyValue(false), false
 	}
 
 	nextRev := curRev + 1
@@ -306,7 +305,7 @@ func (s *mvccStore) prepareDelete(term uint64, key string, revision int64) (walR
 		Deleted:        true,
 		Key:            key,
 	}
-	return rec, curRev, s.lastEntryTerm, latest.toKeyValue(false), true
+	return rec, curRev, s.lastEntryTerm.Load(), latest.toKeyValue(false), true
 }
 
 func (s *mvccStore) prepareCompact(term uint64, targetRev int64) (walRecord, int64, uint64, error) {
@@ -315,10 +314,10 @@ func (s *mvccStore) prepareCompact(term uint64, targetRev int64) (walRecord, int
 
 	curRev := s.currentRevision.Load()
 	if targetRev > curRev {
-		return walRecord{}, curRev, s.lastEntryTerm, server.ErrFutureRev
+		return walRecord{}, curRev, s.lastEntryTerm.Load(), server.ErrFutureRev
 	}
-	if targetRev <= s.compactRevision {
-		return walRecord{}, curRev, s.lastEntryTerm, server.ErrCompacted
+	if targetRev <= s.compactRevision.Load() {
+		return walRecord{}, curRev, s.lastEntryTerm.Load(), server.ErrCompacted
 	}
 	rec := walRecord{
 		Type:            msgCompact,
@@ -326,7 +325,7 @@ func (s *mvccStore) prepareCompact(term uint64, targetRev int64) (walRecord, int
 		CompactRevision: targetRev,
 		Revision:        curRev,
 	}
-	return rec, curRev, s.lastEntryTerm, nil
+	return rec, curRev, s.lastEntryTerm.Load(), nil
 }
 
 // ── Durable commit & replication apply ───────────────────────────────────────
@@ -338,11 +337,14 @@ func (s *mvccStore) CommitRecords(records ...walRecord) error {
 	if len(records) == 0 {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	// Serialize durable WAL commits separately from s.mu so concurrent reads,
+	// watches, heartbeats, and ReadIndex checks never stall on disk fsync or
+	// compaction snapshot rewrites.
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
 
 	curRev := s.currentRevision.Load()
-	compactRev := s.compactRevision
+	compactRev := s.compactRevision.Load()
 
 	toApply := make([]walRecord, 0, len(records))
 	var expectedRev = curRev
@@ -374,16 +376,17 @@ func (s *mvccStore) CommitRecords(records ...walRecord) error {
 		return nil
 	}
 
+	// Durable WAL append + fsync happens without holding s.mu.
 	if err := s.wal.Append(toApply...); err != nil {
 		return err
 	}
 
 	var appliedEntry bool
+	var compactSnap *snapshotData
+	s.mu.Lock()
 	for i := range toApply {
 		rec := &toApply[i]
-		if rec.Term > s.term {
-			s.term = rec.Term
-		}
+		s.SetTerm(rec.Term)
 		switch rec.Type {
 		case msgLogEntry:
 			s.applyEntryLocked(rec)
@@ -392,19 +395,23 @@ func (s *mvccStore) CommitRecords(records ...walRecord) error {
 			s.applyCompactLocked(rec.CompactRevision)
 		}
 	}
-
-	// Atomically rewrite kine.zap.log on compaction so old history is reclaimed on disk.
 	if maxCompactTarget > 0 {
-		snap := s.buildSnapshotLocked()
-		if err := s.wal.RewriteSnapshot(snap); err != nil {
+		compactSnap = s.buildSnapshotLocked()
+	}
+	s.mu.Unlock()
+
+	if appliedEntry {
+		s.broadcast()
+	}
+
+	// Atomically rewrite kine.zap.log on compaction outside s.mu so reads and
+	// watches stay low-latency while disk space is reclaimed.
+	if compactSnap != nil {
+		if err := s.wal.RewriteSnapshot(compactSnap); err != nil {
 			// Compaction record is already durable in the WAL, so memory & WAL remain
 			// consistent even if the space-reclaiming rewrite fails.
 			return fmt.Errorf("quasar store: rewrite compacted snapshot: %w", err)
 		}
-	}
-
-	if appliedEntry {
-		s.broadcast()
 	}
 	return nil
 }
@@ -412,13 +419,15 @@ func (s *mvccStore) CommitRecords(records ...walRecord) error {
 // InstallSnapshot atomically persists snap to kine.zap.log and replaces the
 // in-memory MVCC index. Used when catching up a peer that fell behind compactRevision.
 func (s *mvccStore) InstallSnapshot(snap *snapshotData) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
 
 	if err := s.wal.RewriteSnapshot(snap); err != nil {
 		return err
 	}
+	s.mu.Lock()
 	s.loadSnapshotLocked(snap)
+	s.mu.Unlock()
 	s.broadcast()
 	return nil
 }
@@ -432,7 +441,7 @@ func (s *mvccStore) applyEntryLocked(rec *walRecord) {
 	}
 	s.keys.Set(e.key, append(hist, e))
 	s.currentRevision.Store(e.revision)
-	s.lastEntryTerm = e.term
+	s.lastEntryTerm.Store(e.term)
 }
 
 func (s *mvccStore) applyCompactLocked(revision int64) {
@@ -477,24 +486,25 @@ func (s *mvccStore) applyCompactLocked(revision int64) {
 			s.log = slices.Delete(s.log, 0, cut)
 		}
 	}
-	s.compactRevision = revision
+	s.compactRevision.Store(revision)
 }
 
 func (s *mvccStore) buildSnapshotLocked() *snapshotData {
+	compactRev := s.compactRevision.Load()
 	snap := &snapshotData{
-		Term:            s.term,
-		CompactRevision: s.compactRevision,
+		Term:            s.term.Load(),
+		CompactRevision: compactRev,
 		CurrentRevision: s.currentRevision.Load(),
-		LastEntryTerm:   s.lastEntryTerm,
+		LastEntryTerm:   s.lastEntryTerm.Load(),
 	}
 
-	logStartRev := s.compactRevision
+	logStartRev := compactRev
 	if logStartRev == 0 {
 		logStartRev = 1
 	}
 
 	// Collect floor entries strictly older than the dense log's start revision.
-	if s.compactRevision > 0 {
+	if compactRev > 0 {
 		s.keys.Scan(func(_ string, hist []*entry) bool {
 			for _, e := range hist {
 				if e.revision < logStartRev {
@@ -523,13 +533,14 @@ func (s *mvccStore) SyncPayload(fromRev int64, forceSnapshot bool) syncResp {
 	defer s.mu.RUnlock()
 
 	curRev := s.currentRevision.Load()
+	compactRev := s.compactRevision.Load()
 	resp := syncResp{
-		Term:            s.term,
-		CompactRevision: s.compactRevision,
+		Term:            s.term.Load(),
+		CompactRevision: compactRev,
 		CurrentRevision: curRev,
 	}
 
-	if forceSnapshot || (s.compactRevision > 0 && fromRev < s.compactRevision) {
+	if forceSnapshot || (compactRev > 0 && fromRev < compactRev) {
 		resp.IsSnapshot = true
 		resp.Snapshot = s.buildSnapshotLocked()
 		return resp
@@ -580,8 +591,9 @@ func (s *mvccStore) atRevisionLocked(key string, revision int64) *entry {
 }
 
 func (s *mvccStore) logIndexAfterLocked(rev int64) (int, error) {
-	if s.compactRevision != 0 {
-		rev -= s.compactRevision - 1
+	compactRev := s.compactRevision.Load()
+	if compactRev != 0 {
+		rev -= compactRev - 1
 	}
 	if rev < 0 {
 		return 0, server.ErrCompacted
@@ -598,7 +610,7 @@ func (s *mvccStore) List(key, end string, limit, revision int64, keysOnly bool) 
 		if revision > rev {
 			return rev, nil, server.ErrFutureRev
 		}
-		if revision < s.compactRevision {
+		if revision < s.compactRevision.Load() {
 			return rev, nil, server.ErrCompacted
 		}
 	}
@@ -646,17 +658,18 @@ func (s *mvccStore) After(revision int64) (server.EventBatch, int64, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	compactRev := s.compactRevision.Load()
 	batch := server.EventBatch{CurrentRev: s.currentRevision.Load()}
 	if revision > batch.CurrentRev {
-		return batch, s.compactRevision, nil
+		return batch, compactRev, nil
 	}
-	if revision < s.compactRevision-1 {
-		return batch, s.compactRevision, server.ErrCompacted
+	if revision < compactRev-1 {
+		return batch, compactRev, server.ErrCompacted
 	}
 
 	idx, err := s.logIndexAfterLocked(revision)
 	if err != nil {
-		return batch, s.compactRevision, err
+		return batch, compactRev, err
 	}
 	for i := idx; i < len(s.log); i++ {
 		e := s.log[i]
@@ -671,7 +684,7 @@ func (s *mvccStore) After(revision int64) (server.EventBatch, int64, error) {
 		batch.Events = append(batch.Events, ev)
 		batch.CurrentRev = e.revision
 	}
-	return batch, s.compactRevision, nil
+	return batch, compactRev, nil
 }
 
 func (s *mvccStore) ListStream(ctx context.Context, key, end string, limit, revision int64, keysOnly bool) server.ListResult {

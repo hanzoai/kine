@@ -723,3 +723,122 @@ func TestTTLExpiration(t *testing.T) {
 		return err == nil && kv == nil
 	})
 }
+
+func TestConcurrentReadsDuringCompaction(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	b, err := Open(ctx, &Config{
+		DataDir:           dir,
+		NodeID:            "node-a",
+		Quorum:            1,
+		HeartbeatInterval: 100 * time.Millisecond,
+		LeaseTimeout:      500 * time.Millisecond,
+		RPCTimeout:        2 * time.Second,
+		SyncWrites:        true,
+	})
+	noErr(t, err)
+	defer b.Close()
+	noErr(t, b.Start(ctx))
+
+	var lastRev int64
+	for i := 0; i < 60; i++ {
+		rev, err := b.Create(ctx, fmt.Sprintf("/k/%03d", i), []byte("payload-data"), 0)
+		noErr(t, err)
+		lastRev = rev
+	}
+
+	stop := make(chan struct{})
+	errCh := make(chan error, 8)
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					if _, _, err := b.List(ctx, "/k/", "/k0", 0, 0, false); err != nil {
+						errCh <- err
+						return
+					}
+					_, _, _, _ = b.store.Meta()
+				}
+			}
+		}()
+	}
+
+	_, err = b.Compact(ctx, lastRev-5)
+	noErr(t, err)
+
+	close(stop)
+	wg.Wait()
+	close(errCh)
+	for rerr := range errCh {
+		t.Fatalf("concurrent read failed during compaction: %v", rerr)
+	}
+}
+
+func TestFollowerWatchLinearizableCatchUp(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	aA := freeLocalAddr(t)
+	aB := freeLocalAddr(t)
+	aC := freeLocalAddr(t)
+	peers := []PeerInfo{
+		{ID: "node-a", Addr: aA},
+		{ID: "node-b", Addr: aB},
+		{ID: "node-c", Addr: aC},
+	}
+
+	mkNode := func(id, addr string) *Backend {
+		b, err := Open(ctx, &Config{
+			DataDir:           t.TempDir(),
+			NodeID:            id,
+			ListenAddr:        addr,
+			AdvertiseAddr:     addr,
+			Peers:             peers,
+			Quorum:            2,
+			HeartbeatInterval: 100 * time.Millisecond,
+			LeaseTimeout:      1 * time.Second,
+			RPCTimeout:        2 * time.Second,
+			SyncWrites:        false,
+		})
+		noErr(t, err)
+		return b
+	}
+
+	nA := mkNode("node-a", aA)
+	defer nA.Close()
+	nB := mkNode("node-b", aB)
+	defer nB.Close()
+	nC := mkNode("node-c", aC)
+	defer nC.Close()
+
+	noErr(t, nA.Start(ctx))
+	noErr(t, nB.Start(ctx))
+	noErr(t, nC.Start(ctx))
+
+	waitUntil(t, 3*time.Second, "writer node-a elected with quorum", func() bool {
+		_, w, q, _, _ := nB.ClusterStatus()
+		return q && w == "node-a"
+	})
+
+	var lastRev int64
+	for i := 0; i < 20; i++ {
+		rev, err := nA.Create(ctx, fmt.Sprintf("/watch/%02d", i), []byte("val"), 0)
+		noErr(t, err)
+		lastRev = rev
+	}
+
+	// Open a Watch on follower node-c starting at lastRev; Watch must catch up
+	// linearizably and return CurrentRevision >= lastRev without returning stale rev.
+	wctx, wcancel := context.WithCancel(ctx)
+	defer wcancel()
+	wr := nC.Watch(wctx, lastRev)
+	if wr.CurrentRevision < lastRev {
+		t.Fatalf("follower Watch returned stale revision %d < %d", wr.CurrentRevision, lastRev)
+	}
+}

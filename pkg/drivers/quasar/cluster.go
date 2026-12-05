@@ -31,8 +31,11 @@ type quasarCluster struct {
 	transport *zapTransport
 	backend   *Backend // used to dispatch forwarded writes
 
-	writeMu sync.Mutex
-	syncMu  sync.Mutex
+	writeMu    sync.Mutex
+	syncMu     sync.Mutex
+	probeMu    sync.Mutex
+	probeDone  chan struct{}
+	peerRepSem map[string]chan struct{}
 
 	mu               sync.RWMutex
 	term             uint64
@@ -48,11 +51,16 @@ type quasarCluster struct {
 func newQuasarCluster(cfg *Config, store *mvccStore, backend *Backend) (*quasarCluster, error) {
 	term, rev, lastTerm, compactRev := store.Meta()
 	now := time.Now()
+	peerRepSem := make(map[string]chan struct{}, len(cfg.Peers))
+	for _, p := range cfg.remotePeers() {
+		peerRepSem[p.ID] = make(chan struct{}, 1)
+	}
 	c := &quasarCluster{
-		cfg:     cfg,
-		store:   store,
-		backend: backend,
-		term:    term,
+		cfg:        cfg,
+		store:      store,
+		backend:    backend,
+		peerRepSem: peerRepSem,
+		term:       term,
 		alive: map[string]peerState{
 			cfg.NodeID: {
 				id:              cfg.NodeID,
@@ -198,7 +206,33 @@ func (c *quasarCluster) heartbeatLoop() {
 	}
 }
 
+func (c *quasarCluster) isPeerAlive(id string) bool {
+	c.mu.RLock()
+	st, ok := c.alive[id]
+	c.mu.RUnlock()
+	return ok && time.Since(st.lastSeen) <= c.cfg.LeaseTimeout
+}
+
 func (c *quasarCluster) probePeers() {
+	// Single-flight deduplication so bursts of failing reads/writes do not launch
+	// dozens of concurrent heartbeat probes and catch-up syncs.
+	c.probeMu.Lock()
+	if c.probeDone != nil {
+		done := c.probeDone
+		c.probeMu.Unlock()
+		<-done
+		return
+	}
+	done := make(chan struct{})
+	c.probeDone = done
+	c.probeMu.Unlock()
+	defer func() {
+		c.probeMu.Lock()
+		c.probeDone = nil
+		close(done)
+		c.probeMu.Unlock()
+	}()
+
 	c.mu.Lock()
 	c.updateSelfAliveLocked()
 	localTerm := c.term
@@ -221,9 +255,20 @@ func (c *quasarCluster) probePeers() {
 
 	remotes := c.cfg.remotePeers()
 	var wg sync.WaitGroup
-	probeTimeout := c.cfg.LeaseTimeout
+	// Bound per-peer probe timeout well below LeaseTimeout so a single unreachable
+	// peer never stalls heartbeatLoop long enough to expire healthy peer leases.
+	probeTimeout := c.cfg.HeartbeatInterval * 4
+	if maxProbe := c.cfg.LeaseTimeout / 3; maxProbe > 0 && probeTimeout > maxProbe {
+		probeTimeout = maxProbe
+	}
 	if probeTimeout > c.cfg.RPCTimeout {
 		probeTimeout = c.cfg.RPCTimeout
+	}
+	if probeTimeout < 100*time.Millisecond {
+		probeTimeout = 100 * time.Millisecond
+		if c.cfg.LeaseTimeout > 0 && probeTimeout > c.cfg.LeaseTimeout {
+			probeTimeout = c.cfg.LeaseTimeout
+		}
 	}
 
 	for _, p := range remotes {
@@ -299,7 +344,7 @@ func (c *quasarCluster) probePeers() {
 	if bestPeer != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), c.cfg.RPCTimeout)
 		forceSnap := bestPeer.revision == curRev && bestPeer.lastEntryTerm != curLastTerm
-		if err := c.catchUpFrom(ctx, bestPeer.addr, forceSnap); err != nil {
+		if err := c.catchUpFrom(ctx, bestPeer.addr, bestPeer.revision, forceSnap); err != nil {
 			logrus.Debugf("quasar[%s]: background catch-up from %s failed: %v", c.cfg.NodeID, bestPeer.id, err)
 		}
 		cancel()
@@ -308,7 +353,7 @@ func (c *quasarCluster) probePeers() {
 
 // catchUpFrom pulls missing entries (or a full snapshot if behind compactRevision
 // or diverged) from peerAddr and persists them locally.
-func (c *quasarCluster) catchUpFrom(ctx context.Context, peerAddr string, forceSnapshot bool) error {
+func (c *quasarCluster) catchUpFrom(ctx context.Context, peerAddr string, minRev int64, forceSnapshot bool) error {
 	if c.transport == nil || peerAddr == "" {
 		return nil
 	}
@@ -316,6 +361,9 @@ func (c *quasarCluster) catchUpFrom(ctx context.Context, peerAddr string, forceS
 	defer c.syncMu.Unlock()
 
 	_, localRev, _, localCompact := c.store.Meta()
+	if !forceSnapshot && minRev > 0 && localRev >= minRev {
+		return nil
+	}
 	req := syncReq{
 		FromRev:       localRev,
 		ForceSnapshot: forceSnapshot,
@@ -420,7 +468,7 @@ func (c *quasarCluster) ensureWriterSynced(ctx context.Context) (uint64, error) 
 
 	if bestPeer != nil {
 		forceSnap := bestPeer.revision == localRev && bestPeer.lastEntryTerm != localLastTerm
-		if err := c.catchUpFrom(ctx, bestPeer.addr, forceSnap); err != nil {
+		if err := c.catchUpFrom(ctx, bestPeer.addr, bestPeer.revision, forceSnap); err != nil {
 			return 0, err
 		}
 	}
@@ -500,6 +548,24 @@ func (c *quasarCluster) replicateToQuorum(ctx context.Context, term uint64, prev
 }
 
 func (c *quasarCluster) replicateOnePeer(ctx context.Context, peer PeerInfo, term uint64, prevRev int64, prevTerm uint64, rec walRecord) (bool, uint64) {
+	if sem, ok := c.peerRepSem[peer.ID]; ok {
+		if c.isPeerAlive(peer.ID) {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return false, 0
+			}
+		} else {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			default:
+				return false, 0
+			}
+		}
+	}
+
 	req := appendReq{
 		WriterID: c.cfg.NodeID,
 		Term:     term,
@@ -593,6 +659,9 @@ func (c *quasarCluster) ensureLinearizableRead(ctx context.Context) error {
 
 	attempts := 4
 	for attempt := 0; attempt < attempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		hasQuorum, writerID, writerAddr, _, _ := c.clusterRole()
 		if !hasQuorum {
 			c.probePeers()
@@ -636,7 +705,7 @@ func (c *quasarCluster) ensureLinearizableRead(ctx context.Context) error {
 		}
 
 		if resp.Revision > c.store.CurrentRevision() {
-			if err := c.catchUpFrom(ctx, writerAddr, false); err != nil {
+			if err := c.catchUpFrom(ctx, writerAddr, resp.Revision, false); err != nil {
 				return err
 			}
 		}
@@ -664,7 +733,7 @@ func (c *quasarCluster) forwardWrite(ctx context.Context, writerAddr string, req
 	}
 	// Ensure read-your-writes locally if the replication frame hasn't landed yet.
 	if resp.ErrCode == errCodeNone && resp.Rev > c.store.CurrentRevision() {
-		_ = c.catchUpFrom(ctx, writerAddr, false)
+		_ = c.catchUpFrom(ctx, writerAddr, resp.Rev, false)
 	}
 	return resp, nil
 }

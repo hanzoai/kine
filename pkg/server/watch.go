@@ -85,7 +85,7 @@ type revAt struct {
 	t time.Time
 }
 
-func (s *server) Send(watchId, revision, compactRevision int64, events []*mvccpb.Event, created, canceled bool, cancelReason string) error {
+func (s *server) Send(watchId, revision, compactRevision int64, events []*mvccpb.Event, created, canceled, forceProgress bool, cancelReason string) error {
 	s.Lock()
 	defer s.Unlock()
 	now := time.Now()
@@ -118,14 +118,16 @@ func (s *server) Send(watchId, revision, compactRevision int64, events []*mvccpb
 				rev.t = now
 			}
 		} else if rev, ok := s.maxRev[watchId]; ok {
-			if !hasEvents && now.Sub(rev.t) < s.interval {
-				// watch will call Send even if all events have been filtered out, so that this function
-				// can track max seen revisions to determine if a watch is synced or not. This does mean
-				// that there is no way to tell the difference between a directed notification, and all
-				// events having been filtered out due to not matching the key. Handle this by
-				// surpressing send of directed progress reports if the progress report interval has not
-				// elapsed since the last send.
-				return nil
+			if !hasEvents {
+				if revision < rev.r {
+					revision = rev.r
+				}
+				if !forceProgress && now.Sub(rev.t) < s.interval {
+					// Suppress unsolicited empty responses from filtered-out event batches
+					// until the progress report interval has elapsed, while allowing explicit
+					// progress notifications (forceProgress=true) through immediately.
+					return nil
+				}
 			}
 			rev.t = now
 		}
@@ -146,6 +148,83 @@ func (s *server) Send(watchId, revision, compactRevision int64, events []*mvccpb
 		CancelReason:    cancelReason,
 		CompactRevision: compactRevision,
 	})
+}
+
+// AdvanceRevision records that watchId has processed all events up to revision
+// even when no wire frame is sent (for example, a watch without ProgressNotify
+// whose incoming event batch contained no keys in its range).
+func (s *server) AdvanceRevision(watchId, revision int64) {
+	s.Lock()
+	defer s.Unlock()
+	if rev, ok := s.maxRev[watchId]; ok && revision > rev.r {
+		rev.r = revision
+	}
+}
+
+// SendProgress emits progress notifications in response to an explicit client
+// ProgressRequest. If every watch on the stream has processed the same positive
+// revision, a single broadcast notification (InvalidWatchID) is sent; otherwise
+// strictly-monotonic directed notifications are sent to each ProgressNotify watch
+// that has processed at least its initial batch.
+func (s *server) SendProgress(progressIDs []int64, currentRev int64) {
+	s.Lock()
+	defer s.Unlock()
+
+	if len(s.maxRev) == 0 {
+		return
+	}
+
+	var minRev int64 = math.MaxInt64
+	var maxRev int64
+	for _, rev := range s.maxRev {
+		if rev.r < minRev {
+			minRev = rev.r
+		}
+		if rev.r > maxRev {
+			maxRev = rev.r
+		}
+	}
+
+	now := time.Now()
+	if minRev > 0 && minRev == maxRev {
+		notifyRev := minRev
+		if currentRev > 0 && notifyRev > currentRev {
+			notifyRev = currentRev
+		}
+		for _, rev := range s.maxRev {
+			rev.t = now
+		}
+		logrus.Tracef("WATCH SEND PROGRESS broadcast server=%d, revision=%d", s.id, notifyRev)
+		if err := s.ws.Send(&etcdserverpb.WatchResponse{
+			Header:  &etcdserverpb.ResponseHeader{Revision: notifyRev},
+			WatchId: invalidWatchID,
+		}); err != nil && !clientv3.IsConnCanceled(err) {
+			logrus.Tracef("WATCH SEND PROGRESS broadcast failed server=%d: %v", s.id, err)
+		}
+		return
+	}
+
+	for _, id := range progressIDs {
+		rev, ok := s.maxRev[id]
+		if !ok || rev.r <= 0 {
+			continue
+		}
+		notifyRev := rev.r
+		if currentRev > 0 && notifyRev > currentRev {
+			notifyRev = currentRev
+		}
+		rev.t = now
+		logrus.Tracef("WATCH SEND PROGRESS directed server=%d, id=%d, revision=%d", s.id, id, notifyRev)
+		if err := s.ws.Send(&etcdserverpb.WatchResponse{
+			Header:  &etcdserverpb.ResponseHeader{Revision: notifyRev},
+			WatchId: id,
+		}); err != nil {
+			if !clientv3.IsConnCanceled(err) {
+				logrus.Tracef("WATCH SEND PROGRESS directed failed server=%d, id=%d: %v", s.id, id, err)
+			}
+			return
+		}
+	}
 }
 
 // maxRevision returns the max revision sent to the selected watch, or any
@@ -237,7 +316,7 @@ func (w *watcher) Create(ctx context.Context, r *etcdserverpb.WatchCreateRequest
 
 	var progressCh chan int64
 	if r.ProgressNotify {
-		progressCh = make(chan int64)
+		progressCh = make(chan int64, 1)
 		w.progress[id] = progressCh
 	}
 
@@ -252,7 +331,7 @@ func (w *watcher) watch(ctx context.Context, key, end string, id, startRevision 
 	defer w.wg.Done()
 
 	wr := w.backend.Watch(ctx, startRevision)
-	err := w.server.Send(id, wr.CurrentRevision, 0, nil, true, false, "")
+	err := w.server.Send(id, wr.CurrentRevision, 0, nil, true, false, false, "")
 
 	// NOTE: this releases a lock taken in Create() that ensures that create
 	// requests and responses are processed sequentially.
@@ -275,10 +354,16 @@ func (w *watcher) watch(ctx context.Context, key, end string, id, startRevision 
 	for outer {
 		var revision int64
 		var batch EventBatch
+		var isProgress bool
 
 		// Block on initial read from events or progress channel
 		select {
-		case batch = <-wr.Eventc:
+		case b, ok := <-wr.Eventc:
+			if !ok {
+				outer = false
+				continue
+			}
+			batch = b
 			// got events; read additional queued events from the channel and add to batch
 			inner := true
 			for inner {
@@ -299,18 +384,33 @@ func (w *watcher) watch(ctx context.Context, key, end string, id, startRevision 
 			}
 			// get max revision from collected events
 			revision = batch.CurrentRev
-		case progressRev := <-progressCh:
+		case progressRev, ok := <-progressCh:
+			if !ok {
+				outer = false
+				continue
+			}
 			// have been requested to send progress with no events
 			revision = progressRev
+			isProgress = true
 		}
 
-		// send response - note that there are no events if this is a progress notification.
-		// only send with no events if the watcher has requested progress notifications.
-		events := toEvents(key, end, startRevision, batch)
-		if progressCh != nil || len(events) > 0 {
-			if err := w.server.Send(id, revision, 0, events, false, false, ""); err != nil {
+		if isProgress {
+			if err := w.server.Send(id, revision, 0, nil, false, false, true, ""); err != nil {
 				w.Cancel(id, 0, 0, err)
 			}
+			continue
+		}
+
+		// send response - note that there are no events if all events were filtered out.
+		// Always advance this watch's processed revision so ProgressAll never stalls on
+		// watches that did not opt into ProgressNotify.
+		events := toEvents(key, end, startRevision, batch)
+		if progressCh != nil || len(events) > 0 {
+			if err := w.server.Send(id, revision, 0, events, false, false, false, ""); err != nil {
+				w.Cancel(id, 0, 0, err)
+			}
+		} else if revision > 0 {
+			w.server.AdvanceRevision(id, revision)
 		}
 	}
 
@@ -367,7 +467,7 @@ func (w *watcher) CancelEarly(ctx context.Context, earlyErr error) {
 		return
 	}
 
-	err = w.server.Send(invalidWatchID, rev, 0, nil, true, true, earlyErr.Error())
+	err = w.server.Send(invalidWatchID, rev, 0, nil, true, true, false, earlyErr.Error())
 
 	if err != nil && !clientv3.IsConnCanceled(err) {
 		logrus.Errorf("WATCH Failed to send early cancel response for server=%d: %v", w.id, err)
@@ -386,7 +486,7 @@ func (w *watcher) Cancel(watchID, revision, compactRev int64, err error) {
 	}
 	logrus.Tracef("WATCH CANCEL server=%d, id=%d, reason=%s, compactRev=%d", w.id, watchID, reason, compactRev)
 
-	serr := w.server.Send(watchID, revision, compactRev, nil, false, true, reason)
+	serr := w.server.Send(watchID, revision, compactRev, nil, false, true, false, reason)
 	if serr != nil && err != nil && !clientv3.IsConnCanceled(serr) {
 		logrus.Errorf("WATCH Failed to send cancel response for server=%d, id=%d: %v", w.id, watchID, serr)
 	}
@@ -421,14 +521,15 @@ func (w *watcher) Progress(ctx context.Context) {
 	}
 }
 
-// ProgressAll sends a broadcast watch progress notification if all
-// watches on this server are synced.
+// ProgressAll responds to a client ProgressRequest with a broadcast notification
+// when all watches on this stream are aligned, or directed notifications for
+// each ProgressNotify-enabled watch that has processed its initial batch.
 func (w *watcher) ProgressAll(ctx context.Context) {
 	if !w.notify.Load() {
 		return
 	}
+	defer w.notify.Store(false)
 
-	// If all watchers are synced, send a broadcast progress notification with the latest revision.
 	rev, err := w.backend.CurrentRevision(ctx)
 	if err != nil {
 		logrus.Errorf("Failed to get current revision for ProgressNotify: %v", err)
@@ -436,24 +537,22 @@ func (w *watcher) ProgressAll(ctx context.Context) {
 	}
 
 	w.RLock()
-	defer w.RUnlock()
-	w.notify.Store(false)
-
-	if minRev := w.server.minRevision(); minRev < rev {
-		logrus.Tracef("WATCH SEND PROGRESS FAILED ALL READERS NOT SYNCED server=%d, minRev=%d, revision=%d", w.id, minRev, rev)
-		return
+	progressIDs := make([]int64, 0, len(w.progress))
+	for id := range w.progress {
+		progressIDs = append(progressIDs, id)
 	}
+	w.RUnlock()
 
-	logrus.Tracef("WATCH SEND PROGRESS server=%d, revision=%d", w.id, rev)
-	go w.server.Send(invalidWatchID, rev, 0, nil, false, false, "")
+	w.server.SendProgress(progressIDs, rev)
 }
 
-// ProgressIfSynced sends a progress report on any channels that are synced.
+// ProgressIfSynced sends a periodic progress report on all ProgressNotify watches
+// that have processed at least their initial event batch.
 func (w *watcher) ProgressIfSynced(ctx context.Context) {
 	logrus.Tracef("WATCH PROGRESS TICK server=%d", w.id)
 	if w.notify.Load() {
-		// Do not send direct progress to individual to watches if broadcast progress has been requested.
-		// This avoids sending unxpected double-progress - one broadcast in response to the request, another direct from this timer.
+		// Do not send direct progress to individual watches if broadcast progress has been requested.
+		// This avoids sending unexpected double-progress - one broadcast in response to the request, another direct from this timer.
 		return
 	}
 
@@ -466,12 +565,18 @@ func (w *watcher) ProgressIfSynced(ctx context.Context) {
 	w.RLock()
 	defer w.RUnlock()
 
-	// Send revision to all synced channels
+	// Send revision to all initialized ProgressNotify channels using their processed revision
+	// (capped at current rev) so continuous write traffic never starves periodic bookmarks.
 	for id, progressCh := range w.progress {
-		if w.server.maxRevision(id) == rev {
-			logrus.Tracef("WATCH PROGRESS TICK server=%d, id=%d, revision=%d synced", w.id, id, rev)
+		maxRev := w.server.maxRevision(id)
+		if maxRev > 0 {
+			notifyRev := maxRev
+			if rev > 0 && notifyRev > rev {
+				notifyRev = rev
+			}
+			logrus.Tracef("WATCH PROGRESS TICK server=%d, id=%d, revision=%d synced", w.id, id, notifyRev)
 			select {
-			case progressCh <- rev:
+			case progressCh <- notifyRev:
 			default:
 			}
 		}
