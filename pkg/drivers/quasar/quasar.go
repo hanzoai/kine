@@ -581,6 +581,13 @@ func (b *Backend) Watch(ctx context.Context, revision int64) server.WatchResult 
 	errc := make(chan error, 1)
 	wr := server.WatchResult{Eventc: result, Errorc: errc}
 
+	// On followers, ensure local WAL is caught up when watching from latest (0)
+	// or from a revision ahead of the local replica so K8s cacher / WatchList
+	// never hits "Too large resource version" or stalls waiting for bookmarks.
+	if b.cfg.isClustered() && (revision == 0 || revision > b.store.CurrentRevision()) {
+		_ = b.cluster.ensureLinearizableRead(ctx)
+	}
+
 	var batch server.EventBatch
 	var compactRev int64
 	var err error
