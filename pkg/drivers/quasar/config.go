@@ -17,8 +17,8 @@ import (
 
 const (
 	defaultDataDir           = "db/quasar"
-	defaultHeartbeatInterval = 250 * time.Millisecond
-	defaultRPCTimeout        = 3 * time.Second
+	defaultHeartbeatInterval = 500 * time.Millisecond
+	defaultRPCTimeout        = 5 * time.Second
 )
 
 // PeerInfo identifies a Quasar cluster peer by its stable NodeID and ZAP TCP address.
@@ -148,7 +148,7 @@ func parseConfig(cfg *drivers.Config) (*Config, error) {
 		hbInterval = d
 	}
 
-	leaseTimeout := 3 * hbInterval
+	leaseTimeout := 6 * hbInterval
 	if v := strings.TrimSpace(q.Get("lease-timeout")); v != "" {
 		d, err := time.ParseDuration(v)
 		if err != nil || d <= 0 {
