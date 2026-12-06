@@ -929,3 +929,70 @@ func TestQuasarHungPeerDoesNotStallProbeOrWrites(t *testing.T) {
 		}
 	}
 }
+
+func TestAsyncSnapshotRewritePreservesConcurrentWrites(t *testing.T) {
+	dir := t.TempDir()
+	ctx := t.Context()
+
+	b1, err := Open(ctx, &Config{
+		DataDir:    dir,
+		NodeID:     "rewrite-node",
+		Quorum:     1,
+		SyncWrites: true,
+	})
+	noErr(t, err)
+
+	var r1 int64
+	for i := 0; i < 20; i++ {
+		rev, cerr := b1.Create(ctx, fmt.Sprintf("/k/%02d", i), []byte("initial"), 0)
+		noErr(t, cerr)
+		if i == 0 {
+			r1 = rev
+		}
+	}
+	_, _, _, err = b1.Update(ctx, "/k/00", []byte("updated-0"), r1, 0)
+	noErr(t, err)
+	_, err = b1.Compact(ctx, 10)
+	noErr(t, err)
+
+	// Force a staged background rewrite while concurrent writes and a second compact run.
+	done := make(chan error, 1)
+	go func() {
+		done <- b1.store.rewriteCompactedWAL()
+	}()
+
+	for i := 20; i < 40; i++ {
+		_, cerr := b1.Create(ctx, fmt.Sprintf("/k/%02d", i), []byte("concurrent"), 0)
+		noErr(t, cerr)
+	}
+	_, err = b1.Compact(ctx, 25)
+	noErr(t, err)
+
+	noErr(t, <-done)
+	finalRev, err := b1.CurrentRevision(ctx)
+	noErr(t, err)
+	noErr(t, b1.Close())
+
+	// Reopen from rewritten kine.zap.log and verify exact state + compact boundary.
+	b2, err := Open(ctx, &Config{
+		DataDir:    dir,
+		NodeID:     "rewrite-node",
+		Quorum:     1,
+		SyncWrites: true,
+	})
+	noErr(t, err)
+	defer b2.Close()
+
+	rev2, err := b2.CurrentRevision(ctx)
+	noErr(t, err)
+	expEqual(t, finalRev, rev2)
+	expEqual(t, int64(25), b2.store.compactRevision.Load())
+
+	_, kv0, err := b2.Get(ctx, "/k/00", 0, false)
+	noErr(t, err)
+	expEqual(t, "updated-0", string(kv0.Value))
+
+	_, kv39, err := b2.Get(ctx, "/k/39", 0, false)
+	noErr(t, err)
+	expEqual(t, "concurrent", string(kv39.Value))
+}

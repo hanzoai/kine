@@ -226,6 +226,99 @@ func (w *zapWAL) RewriteSnapshot(snap *snapshotData) error {
 	return nil
 }
 
+// StageSnapshotTmp encodes snap into kine.zap.log.tmp and fsyncs it WITHOUT
+// holding w.mu, so concurrent WAL appends never block on snapshot serialization
+// or multi-megabyte disk flushes.
+func (w *zapWAL) StageSnapshotTmp(snap *snapshotData) (*os.File, string, int64, error) {
+	tmpPath := filepath.Join(w.dir, walTmpFileName)
+	tmpFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil, "", 0, fmt.Errorf("quasar wal: open tmp snapshot: %w", err)
+	}
+	frame := zapFrame{
+		Type:    msgSnapshot,
+		Payload: encodeSnapshotPayload(snap),
+	}
+	n, err := writeFrame(tmpFile, frame)
+	if err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return nil, "", 0, fmt.Errorf("quasar wal: write snapshot frame: %w", err)
+	}
+	if w.syncWrites {
+		if err := tmpFile.Sync(); err != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			return nil, "", 0, fmt.Errorf("quasar wal: sync tmp snapshot: %w", err)
+		}
+	}
+	return tmpFile, tmpPath, int64(n), nil
+}
+
+// CommitStagedSnapshot appends any tail records written after snap.CurrentRevision
+// to tmpFile, fsyncs the tiny delta, and atomically swaps tmpPath into kine.zap.log.
+// Caller must hold mvccStore.commitMu so no concurrent Append runs during the swap.
+func (w *zapWAL) CommitStagedSnapshot(tmpFile *os.File, tmpPath string, baseBytes int64, tail ...walRecord) (int64, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return 0, errors.New("quasar wal: closed")
+	}
+
+	totalBytes := baseBytes
+	for i := range tail {
+		frame := encodeWALRecord(&tail[i])
+		n, err := writeFrame(tmpFile, frame)
+		if err != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			return 0, fmt.Errorf("quasar wal: write tail frame: %w", err)
+		}
+		totalBytes += int64(n)
+	}
+	if len(tail) > 0 && w.syncWrites {
+		if err := tmpFile.Sync(); err != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			return 0, fmt.Errorf("quasar wal: sync tail frames: %w", err)
+		}
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return 0, fmt.Errorf("quasar wal: close tmp snapshot: %w", err)
+	}
+
+	if err := w.file.Close(); err != nil {
+		w.file = nil
+		return 0, fmt.Errorf("quasar wal: close old log before rename: %w", err)
+	}
+	w.file = nil
+
+	if err := os.Rename(tmpPath, w.path); err != nil {
+		return 0, fmt.Errorf("quasar wal: rename snapshot: %w", err)
+	}
+	if w.syncWrites {
+		if dirFile, derr := os.Open(w.dir); derr == nil {
+			_ = dirFile.Sync()
+			_ = dirFile.Close()
+		}
+	}
+
+	newFile, err := os.OpenFile(w.path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return 0, fmt.Errorf("quasar wal: reopen after snapshot: %w", err)
+	}
+	if _, err := newFile.Seek(totalBytes, io.SeekStart); err != nil {
+		_ = newFile.Close()
+		return 0, fmt.Errorf("quasar wal: seek after snapshot: %w", err)
+	}
+	w.file = newFile
+	w.size.Store(totalBytes)
+	return totalBytes, nil
+}
+
 // Size returns the current on-disk byte size of kine.zap.log.
 func (w *zapWAL) Size() int64 {
 	return w.size.Load()

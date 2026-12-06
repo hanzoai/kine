@@ -64,14 +64,27 @@ func (k keyString) InRange(key, end string) bool {
 
 // mvccStore is the local durable MVCC storage engine backed by an append-only
 // ZAP binary framed WAL (kine.zap.log) and an in-memory B-tree index.
+// minCompactRewriteDelta is the minimum WAL byte growth since the last snapshot
+// before Compact triggers a background snapshot rewrite. Every msgCompact is
+// already durably appended to kine.zap.log, so skipping multi-MB rewrites on
+// routine 5-minute apiserver compactions prevents multi-second fsync stalls.
+const minCompactRewriteDelta int64 = 64 << 20 // 64 MiB
+
 type mvccStore struct {
-	commitMu        sync.Mutex
-	mu              sync.RWMutex
-	currentRevision atomic.Int64
-	compactRevision atomic.Int64
-	term            atomic.Uint64
-	lastEntryTerm   atomic.Uint64
-	stateHash       [32]byte
+	commitMu          sync.Mutex
+	mu                sync.RWMutex
+	currentRevision   atomic.Int64
+	compactRevision   atomic.Int64
+	term              atomic.Uint64
+	lastEntryTerm     atomic.Uint64
+	stateHash         [32]byte
+	lastSnapshotBytes atomic.Int64
+	capturingTail     bool
+	tailAborted       bool
+	tailBuf           []walRecord
+	rewriteRunning    atomic.Bool
+	rewriteWg         sync.WaitGroup
+	closed            atomic.Bool
 
 	log  []*entry
 	keys *btree.Map[string, []*entry]
@@ -92,10 +105,15 @@ func openMVCCStore(dir string, syncWrites bool) (*mvccStore, error) {
 		return nil, err
 	}
 	s.wal = wal
+	s.lastSnapshotBytes.Store(wal.Size())
 	return s, nil
 }
 
 func (s *mvccStore) Close() error {
+	s.closed.Store(true)
+	s.rewriteWg.Wait()
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
 	if s.wal != nil {
 		return s.wal.Close()
 	}
@@ -383,8 +401,11 @@ func (s *mvccStore) CommitRecords(records ...walRecord) error {
 		return err
 	}
 
+	if s.capturingTail {
+		s.tailBuf = append(s.tailBuf, toApply...)
+	}
+
 	var appliedEntry bool
-	var compactSnap *snapshotData
 	s.mu.Lock()
 	for i := range toApply {
 		rec := &toApply[i]
@@ -397,25 +418,77 @@ func (s *mvccStore) CommitRecords(records ...walRecord) error {
 			s.applyCompactLocked(rec.CompactRevision)
 		}
 	}
-	if maxCompactTarget > 0 {
-		compactSnap = s.buildSnapshotLocked()
-	}
 	s.mu.Unlock()
 
 	if appliedEntry {
 		s.broadcast()
 	}
 
-	// Atomically rewrite kine.zap.log on compaction outside s.mu so reads and
-	// watches stay low-latency while disk space is reclaimed.
-	if compactSnap != nil {
-		if err := s.wal.RewriteSnapshot(compactSnap); err != nil {
-			// Compaction record is already durable in the WAL, so memory & WAL remain
-			// consistent even if the space-reclaiming rewrite fails.
-			return fmt.Errorf("quasar store: rewrite compacted snapshot: %w", err)
-		}
+	if maxCompactTarget > 0 && !s.closed.Load() &&
+		s.wal.Size()-s.lastSnapshotBytes.Load() >= minCompactRewriteDelta {
+		s.triggerAsyncSnapshotRewrite()
 	}
 	return nil
+}
+
+func (s *mvccStore) triggerAsyncSnapshotRewrite() {
+	if !s.rewriteRunning.CompareAndSwap(false, true) {
+		return
+	}
+	s.rewriteWg.Add(1)
+	go func() {
+		defer s.rewriteWg.Done()
+		defer s.rewriteRunning.Store(false)
+		_ = s.rewriteCompactedWAL()
+	}()
+}
+
+// rewriteCompactedWAL stages and fsyncs the compacted snapshot in kine.zap.log.tmp
+// WITHOUT holding commitMu or writeMu, then briefly acquires commitMu only to
+// append any concurrent tail records and atomically rename kine.zap.log.
+func (s *mvccStore) rewriteCompactedWAL() error {
+	s.commitMu.Lock()
+	if s.closed.Load() {
+		s.commitMu.Unlock()
+		return nil
+	}
+	s.mu.RLock()
+	snap := s.buildSnapshotLocked()
+	s.mu.RUnlock()
+	s.tailBuf = nil
+	s.tailAborted = false
+	s.capturingTail = true
+	s.commitMu.Unlock()
+
+	cleanupCapture := func() {
+		s.commitMu.Lock()
+		s.capturingTail = false
+		s.tailBuf = nil
+		s.commitMu.Unlock()
+	}
+
+	tmpFile, tmpPath, baseBytes, err := s.wal.StageSnapshotTmp(snap)
+	if err != nil {
+		cleanupCapture()
+		return err
+	}
+
+	s.commitMu.Lock()
+	tail := s.tailBuf
+	aborted := s.tailAborted || s.closed.Load()
+	s.capturingTail = false
+	s.tailBuf = nil
+	if aborted {
+		s.commitMu.Unlock()
+		_ = tmpFile.Close()
+		return nil
+	}
+	newSize, err := s.wal.CommitStagedSnapshot(tmpFile, tmpPath, baseBytes, tail...)
+	if err == nil {
+		s.lastSnapshotBytes.Store(newSize)
+	}
+	s.commitMu.Unlock()
+	return err
 }
 
 // InstallSnapshot atomically persists snap to kine.zap.log and replaces the
@@ -424,9 +497,14 @@ func (s *mvccStore) InstallSnapshot(snap *snapshotData) error {
 	s.commitMu.Lock()
 	defer s.commitMu.Unlock()
 
+	if s.capturingTail {
+		s.tailAborted = true
+		s.tailBuf = nil
+	}
 	if err := s.wal.RewriteSnapshot(snap); err != nil {
 		return err
 	}
+	s.lastSnapshotBytes.Store(s.wal.Size())
 	s.mu.Lock()
 	s.loadSnapshotLocked(snap)
 	s.mu.Unlock()
