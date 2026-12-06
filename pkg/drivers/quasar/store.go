@@ -3,6 +3,7 @@ package quasar
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -70,6 +71,7 @@ type mvccStore struct {
 	compactRevision atomic.Int64
 	term            atomic.Uint64
 	lastEntryTerm   atomic.Uint64
+	stateHash       [32]byte
 
 	log  []*entry
 	keys *btree.Map[string, []*entry]
@@ -440,8 +442,16 @@ func (s *mvccStore) applyEntryLocked(rec *walRecord) {
 		e.prev = hist[len(hist)-1]
 	}
 	s.keys.Set(e.key, append(hist, e))
+	s.stateHash = computeEntryStateHash(s.stateHash, e.revision, e.term, e.key, e.value, e.deleted)
 	s.currentRevision.Store(e.revision)
 	s.lastEntryTerm.Store(e.term)
+}
+
+func (s *mvccStore) StateHashHex() string {
+	s.mu.RLock()
+	h := s.stateHash
+	s.mu.RUnlock()
+	return hex.EncodeToString(h[:])
 }
 
 func (s *mvccStore) applyCompactLocked(revision int64) {

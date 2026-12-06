@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/pprof"
+	"sync"
 
 	"github.com/k3s-io/kine/pkg/tls"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -21,6 +22,20 @@ const (
 	defaultBindAddress = ":8080"
 	metricsPath        = "/metrics"
 )
+
+
+var (
+	extraMu       sync.RWMutex
+	extraHandlers = map[string]http.Handler{}
+)
+
+// RegisterHandler mounts an additional HTTP handler (such as Quasar blockchain-kine
+// /chain/* endpoints) on the metrics HTTP server.
+func RegisterHandler(pattern string, h http.Handler) {
+	extraMu.Lock()
+	extraHandlers[pattern] = h
+	extraMu.Unlock()
+}
 
 func Serve(ctx context.Context, config Config) {
 	if config.ServerAddress == "" {
@@ -41,6 +56,11 @@ func Serve(ctx context.Context, config Config) {
 	})
 	mux := http.NewServeMux()
 	mux.Handle(metricsPath, handler)
+	extraMu.RLock()
+	for pattern, h := range extraHandlers {
+		mux.Handle(pattern, h)
+	}
+	extraMu.RUnlock()
 
 	if config.EnableProfiling {
 		mux.HandleFunc("/debug/pprof/", pprof.Index)

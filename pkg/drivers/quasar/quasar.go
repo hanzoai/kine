@@ -30,6 +30,7 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 	if err != nil {
 		return false, nil, err
 	}
+	b.chain.registerHTTP()
 
 	if wg != nil {
 		wg.Add(1)
@@ -56,6 +57,7 @@ type Backend struct {
 	cfg         *Config
 	store       *mvccStore
 	cluster     *quasarCluster
+	chain       *chainLedger
 	broadcaster broadcaster.Broadcaster
 
 	ctxMu     sync.RWMutex
@@ -90,6 +92,7 @@ func Open(ctx context.Context, cfg *Config) (*Backend, error) {
 		return nil, err
 	}
 	b.cluster = cluster
+	b.chain = newChainLedger(b)
 	return b, nil
 }
 
@@ -159,6 +162,7 @@ func (b *Backend) Start(ctx context.Context) error {
 	}
 
 	go ttl.Run(ctx, b)
+	go b.chain.StartAnchorLoop(ctx)
 	return nil
 }
 
