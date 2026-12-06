@@ -40,6 +40,8 @@ type quasarCluster struct {
 	mu               sync.RWMutex
 	term             uint64
 	alive            map[string]peerState
+	peerFail         map[string]time.Time
+	peerProbing      map[string]bool
 	currentWriter    string
 	writerSyncedTerm uint64
 
@@ -59,8 +61,10 @@ func newQuasarCluster(cfg *Config, store *mvccStore, backend *Backend) (*quasarC
 		cfg:        cfg,
 		store:      store,
 		backend:    backend,
-		peerRepSem: peerRepSem,
-		term:       term,
+		peerRepSem:  peerRepSem,
+		term:        term,
+		peerFail:    make(map[string]time.Time),
+		peerProbing: make(map[string]bool),
 		alive: map[string]peerState{
 			cfg.NodeID: {
 				id:              cfg.NodeID,
@@ -184,6 +188,7 @@ func (c *quasarCluster) ingestHeartbeat(msg heartbeatMsg) {
 		lastEntryTerm:   msg.LastEntryTerm,
 		compactRevision: msg.CompactRevision,
 	}
+	delete(c.peerFail, msg.NodeID)
 	c.mu.Unlock()
 }
 
@@ -211,6 +216,32 @@ func (c *quasarCluster) isPeerAlive(id string) bool {
 	st, ok := c.alive[id]
 	c.mu.RUnlock()
 	return ok && time.Since(st.lastSeen) <= c.cfg.LeaseTimeout
+}
+
+func (c *quasarCluster) markPeerFailed(id string) {
+	c.mu.Lock()
+	c.peerFail[id] = time.Now()
+	c.mu.Unlock()
+}
+
+func (c *quasarCluster) clearPeerFailed(id string) {
+	c.mu.Lock()
+	delete(c.peerFail, id)
+	c.mu.Unlock()
+}
+
+func (c *quasarCluster) isPeerFailing(id string) bool {
+	c.mu.RLock()
+	failAt, failed := c.peerFail[id]
+	st, ok := c.alive[id]
+	c.mu.RUnlock()
+	if !failed {
+		return false
+	}
+	if !ok {
+		return true
+	}
+	return !st.lastSeen.After(failAt)
 }
 
 func (c *quasarCluster) probePeers() {
@@ -271,27 +302,74 @@ func (c *quasarCluster) probePeers() {
 		}
 	}
 
+	// Separate healthy/unknown peers from already-failing peers so a single hung
+	// peer (e.g. TCP accept with no reply) never blocks probePeers(), ReadIndex,
+	// or follower catch-up for probeTimeout on every tick.
+	bgFailTimeout := probeTimeout
+	if bgFailTimeout > 500*time.Millisecond {
+		bgFailTimeout = 500 * time.Millisecond
+	}
+	var syncPeers []PeerInfo
+	var bgPeers []PeerInfo
 	for _, p := range remotes {
+		if c.isPeerFailing(p.ID) {
+			bgPeers = append(bgPeers, p)
+		} else {
+			syncPeers = append(syncPeers, p)
+		}
+	}
+	// If we do not have enough healthy peers to satisfy quorum, probe all peers
+	// synchronously so recovery is observed immediately.
+	if len(syncPeers)+1 < c.cfg.Quorum {
+		syncPeers = remotes
+		bgPeers = nil
+	}
+
+	probeOne := func(peer PeerInfo, timeout time.Duration) {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		respFrame, err := c.transport.Call(ctx, peer.Addr, msgHeartbeatReq, payload)
+		if err != nil || respFrame.Type != msgHeartbeatResp {
+			c.markPeerFailed(peer.ID)
+			return
+		}
+		resp, err := decodeHeartbeat(respFrame.Payload)
+		if err != nil {
+			c.markPeerFailed(peer.ID)
+			return
+		}
+		if resp.Addr == "" {
+			resp.Addr = peer.Addr
+		}
+		c.ingestHeartbeat(resp)
+	}
+
+	// Launch background recovery probes for already-failing peers (deduplicated per peer).
+	for _, p := range bgPeers {
+		c.mu.Lock()
+		if c.peerProbing[p.ID] {
+			c.mu.Unlock()
+			continue
+		}
+		c.peerProbing[p.ID] = true
+		c.mu.Unlock()
+		c.wg.Add(1)
+		go func(peer PeerInfo) {
+			defer c.wg.Done()
+			defer func() {
+				c.mu.Lock()
+				delete(c.peerProbing, peer.ID)
+				c.mu.Unlock()
+			}()
+			probeOne(peer, bgFailTimeout)
+		}(p)
+	}
+
+	for _, p := range syncPeers {
 		wg.Add(1)
 		go func(peer PeerInfo) {
 			defer wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
-			defer cancel()
-			respFrame, err := c.transport.Call(ctx, peer.Addr, msgHeartbeatReq, payload)
-			if err != nil {
-				return
-			}
-			if respFrame.Type != msgHeartbeatResp {
-				return
-			}
-			resp, err := decodeHeartbeat(respFrame.Payload)
-			if err != nil {
-				return
-			}
-			if resp.Addr == "" {
-				resp.Addr = peer.Addr
-			}
-			c.ingestHeartbeat(resp)
+			probeOne(peer, probeTimeout)
 		}(p)
 	}
 	wg.Wait()
@@ -510,7 +588,11 @@ func (c *quasarCluster) replicateToQuorum(ctx context.Context, term uint64, prev
 
 	for _, p := range remotes {
 		go func(peer PeerInfo) {
-			rctx, cancel := context.WithTimeout(context.Background(), c.cfg.RPCTimeout)
+			timeout := c.cfg.RPCTimeout
+			if c.isPeerFailing(peer.ID) && timeout > 2*time.Second {
+				timeout = 2 * time.Second
+			}
+			rctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
 			ok, staleTerm := c.replicateOnePeer(rctx, peer, term, prevRev, prevTerm, rec)
 			resCh <- repResult{ok: ok, staleTerm: staleTerm}
@@ -549,7 +631,7 @@ func (c *quasarCluster) replicateToQuorum(ctx context.Context, term uint64, prev
 
 func (c *quasarCluster) replicateOnePeer(ctx context.Context, peer PeerInfo, term uint64, prevRev int64, prevTerm uint64, rec walRecord) (bool, uint64) {
 	if sem, ok := c.peerRepSem[peer.ID]; ok {
-		if c.isPeerAlive(peer.ID) {
+		if c.isPeerAlive(peer.ID) && !c.isPeerFailing(peer.ID) {
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
@@ -576,15 +658,19 @@ func (c *quasarCluster) replicateOnePeer(ctx context.Context, peer PeerInfo, ter
 
 	respFrame, err := c.transport.Call(ctx, peer.Addr, msgAppendReq, encodeAppendReq(&req))
 	if err != nil {
+		c.markPeerFailed(peer.ID)
 		return false, 0
 	}
 	if respFrame.Type != msgAppendResp {
+		c.markPeerFailed(peer.ID)
 		return false, 0
 	}
 	resp, err := decodeAppendResp(respFrame.Payload)
 	if err != nil {
+		c.markPeerFailed(peer.ID)
 		return false, 0
 	}
+	c.clearPeerFailed(peer.ID)
 	if resp.StaleTerm {
 		return false, resp.Term
 	}
@@ -712,6 +798,20 @@ func (c *quasarCluster) ensureLinearizableRead(ctx context.Context) error {
 		return nil
 	}
 	return server.ErrNoLeader
+}
+
+// ensureRevision catches up a follower to at least minRev if a caller explicitly
+// requests a revision ahead of the local WAL (preventing K8s "Too large resource
+// version" errors during 1ms replication races).
+func (c *quasarCluster) ensureRevision(ctx context.Context, minRev int64) error {
+	if !c.cfg.isClustered() || minRev <= 0 || c.store.CurrentRevision() >= minRev {
+		return nil
+	}
+	hasQuorum, writerID, writerAddr, _, _ := c.clusterRole()
+	if !hasQuorum || writerID == c.cfg.NodeID || writerAddr == "" {
+		return nil
+	}
+	return c.catchUpFrom(ctx, writerAddr, minRev, false)
 }
 
 // ── Follower-to-Writer Forwarding ────────────────────────────────────────────

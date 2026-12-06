@@ -842,3 +842,90 @@ func TestFollowerWatchLinearizableCatchUp(t *testing.T) {
 		t.Fatalf("follower Watch returned stale revision %d < %d", wr.CurrentRevision, lastRev)
 	}
 }
+
+func TestQuasarHungPeerDoesNotStallProbeOrWrites(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Peer C is a TCP blackhole: accepts connections and never replies (simulating a wedged node).
+	blackholeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	noErr(t, err)
+	defer blackholeLn.Close()
+	var accepted []net.Conn
+	var accMu sync.Mutex
+	go func() {
+		for {
+			c, err := blackholeLn.Accept()
+			if err != nil {
+				return
+			}
+			accMu.Lock()
+			accepted = append(accepted, c)
+			accMu.Unlock()
+		}
+	}()
+	defer func() {
+		accMu.Lock()
+		for _, c := range accepted {
+			_ = c.Close()
+		}
+		accMu.Unlock()
+	}()
+
+	aA := freeLocalAddr(t)
+	aB := freeLocalAddr(t)
+	aC := blackholeLn.Addr().String()
+	peers := []PeerInfo{
+		{ID: "node-a", Addr: aA},
+		{ID: "node-b", Addr: aB},
+		{ID: "node-c", Addr: aC},
+	}
+
+	mkNode := func(id, addr string) *Backend {
+		b, err := Open(ctx, &Config{
+			DataDir:           t.TempDir(),
+			NodeID:            id,
+			ListenAddr:        addr,
+			AdvertiseAddr:     addr,
+			Peers:             peers,
+			Quorum:            2,
+			HeartbeatInterval: 200 * time.Millisecond,
+			LeaseTimeout:      6 * time.Second,
+			RPCTimeout:        6 * time.Second,
+			SyncWrites:        false,
+		})
+		noErr(t, err)
+		return b
+	}
+
+	nA := mkNode("node-a", aA)
+	defer nA.Close()
+	nB := mkNode("node-b", aB)
+	defer nB.Close()
+
+	noErr(t, nA.Start(ctx))
+	noErr(t, nB.Start(ctx))
+
+	// After initial probe marks node-c failing, subsequent probePeers() and writes
+	// on both writer (node-a) and follower (node-b) must stay fast (<500ms) instead
+	// of stalling for probeTimeout (800ms-2s) or RPCTimeout (6s).
+	start := time.Now()
+	nB.cluster.probePeers()
+	if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+		t.Fatalf("probePeers stalled for %v despite healthy quorum", elapsed)
+	}
+
+	for i := 0; i < 10; i++ {
+		wStart := time.Now()
+		rev, err := nB.Create(ctx, fmt.Sprintf("/hung-peer/%02d", i), []byte("ok"), 0)
+		noErr(t, err)
+		if elapsed := time.Since(wStart); elapsed > 500*time.Millisecond {
+			t.Fatalf("follower Create %d stalled for %v with hung 3rd peer", i, elapsed)
+		}
+		gotRev, kvs, err := nB.List(ctx, fmt.Sprintf("/hung-peer/%02d", i), "", 1, rev, false)
+		noErr(t, err)
+		if gotRev < rev || len(kvs) != 1 {
+			t.Fatalf("follower List(rev=%d) returned gotRev=%d len=%d", rev, gotRev, len(kvs))
+		}
+	}
+}

@@ -196,6 +196,9 @@ func (b *Backend) List(ctx context.Context, key, end string, limit, revision int
 	if err := b.cluster.ensureLinearizableRead(ctx); err != nil {
 		return b.store.CurrentRevision(), nil, err
 	}
+	if revision > b.store.CurrentRevision() {
+		_ = b.cluster.ensureRevision(ctx, revision)
+	}
 	return b.store.List(key, end, limit, revision, keysOnly)
 }
 
@@ -207,6 +210,9 @@ func (b *Backend) ListStream(ctx context.Context, key, end string, limit, revisi
 		close(kvc)
 		close(errc)
 		return server.ListResult{KVc: kvc, Errorc: errc, CurrentRevision: b.store.CurrentRevision()}
+	}
+	if revision > b.store.CurrentRevision() {
+		_ = b.cluster.ensureRevision(ctx, revision)
 	}
 	return b.store.ListStream(ctx, key, end, limit, revision, keysOnly)
 }
