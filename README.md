@@ -29,3 +29,7 @@ If you want to run multiple Kine instances (or multiple K3s server nodes, using 
 ## Developer Documentation
 
 A high level flow diagram and overview of code structure is available at [docs/flow.md](/docs/flow.md).
+
+## Hanzo Consensus architecture
+
+Hanzo Consensus (`hanzoai/consensus`, planned extraction) is the Quasar-backed coordination layer; Kine remains the Kubernetes etcd-compatible adapter. Preserve endpoint and log compatibility. The reported live 3-voter 2/3 CFT profile is distinct from the 7-voter 5/7 BFT target. Hanzo HA is a system property, not a daemon. See [HIP-0125](https://github.com/hanzoai/hips/blob/main/HIPs/hip-0125-consensus-plugin-placement-platform.md).
