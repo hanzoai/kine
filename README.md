@@ -29,3 +29,7 @@ If you want to run multiple Kine instances (or multiple K3s server nodes, using 
 ## Developer Documentation
 
 A high level flow diagram and overview of code structure is available at [docs/flow.md](/docs/flow.md).
+
+## Hanzo HA & Quasar Consensus architecture
+
+Hanzo HA (`hanzoai/ha`, backed by native Quasar consensus from `github.com/luxfi/consensus/protocol/quasar`) is the canonical coordination framework securing the cloud, network/ingress, data planes, and blockchain chains; `hanzoai/kine` is retained as the Kubernetes etcd-compatible adapter. Rendezvous (HRW) hashing in `hanzoai/ha` proposes placement preferences only, while Quasar/Kine coordination provides fenced writer ownership. Preserve endpoint, persisted log, and deployment compatibility. The live 3-node 2/3 CFT quorum profile is distinct from HIP-0125's 7-voter 5/7 BFT finality target. See [HIP-0125](https://github.com/hanzoai/hips/blob/main/HIPs/hip-0125-consensus-plugin-placement-platform.md).
