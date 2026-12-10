@@ -6,19 +6,23 @@ package main
 import "C"
 
 import (
+	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"unsafe"
 
 	"github.com/k3s-io/kine/pkg/adapter/kine"
+	"github.com/k3s-io/kine/pkg/ha/proxy"
 	"github.com/k3s-io/kine/pkg/version"
 )
 
 var (
-	mu      sync.Mutex
-	active  *kine.Handle
-	verCStr *C.char
-	verOnce sync.Once
+	mu          sync.Mutex
+	active      *kine.Handle
+	activeProxy *proxy.Handle
+	verCStr     *C.char
+	verOnce     sync.Once
 )
 
 func writeErr(errBuf *C.char, errBufLen C.int, msg string) {
@@ -74,9 +78,14 @@ func hanzo_ha_start(adapterName *C.char, listenAddr *C.char, metricsAddr *C.char
 //export hanzo_ha_stop
 func hanzo_ha_stop() {
 	mu.Lock()
+	p := activeProxy
+	activeProxy = nil
 	h := active
 	active = nil
 	mu.Unlock()
+	if p != nil {
+		p.Stop()
+	}
 	if h != nil {
 		h.Stop()
 	}
@@ -91,6 +100,91 @@ func hanzo_ha_running() C.int {
 		return 1
 	}
 	return 0
+}
+
+//export hanzo_ha_proxy_start
+func hanzo_ha_proxy_start(configJSON *C.char, errBuf *C.char, errBufLen C.int) C.int {
+	cfg := proxy.DefaultConfig()
+	if configJSON != nil {
+		raw := strings.TrimSpace(C.GoString(configJSON))
+		if raw != "" {
+			if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+				writeErr(errBuf, errBufLen, fmt.Sprintf("hanzo-ha-proxy: invalid config JSON: %v", err))
+				return -1
+			}
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if activeProxy != nil && activeProxy.Running() {
+		return 0
+	}
+
+	h, err := proxy.Start(cfg)
+	if err != nil {
+		writeErr(errBuf, errBufLen, err.Error())
+		return -1
+	}
+	activeProxy = h
+	return 0
+}
+
+//export hanzo_ha_proxy_stop
+func hanzo_ha_proxy_stop() {
+	mu.Lock()
+	p := activeProxy
+	activeProxy = nil
+	mu.Unlock()
+	if p != nil {
+		p.Stop()
+	}
+}
+
+//export hanzo_ha_proxy_running
+func hanzo_ha_proxy_running() C.int {
+	mu.Lock()
+	p := activeProxy
+	mu.Unlock()
+	if p != nil && p.Running() {
+		return 1
+	}
+	return 0
+}
+
+//export hanzo_ha_proxy_status_json
+func hanzo_ha_proxy_status_json(outBuf *C.char, outBufLen C.int) C.int {
+	if outBuf == nil || outBufLen <= 0 {
+		return -1
+	}
+
+	mu.Lock()
+	p := activeProxy
+	mu.Unlock()
+
+	var st proxy.Status
+	if p != nil {
+		st = p.Status()
+	} else {
+		st = proxy.Status{
+			Running:   false,
+			Listeners: map[string]proxy.ListenerStatus{},
+		}
+	}
+
+	data, err := json.Marshal(st)
+	if err != nil {
+		return -1
+	}
+
+	dst := unsafe.Slice((*byte)(unsafe.Pointer(outBuf)), int(outBufLen))
+	if len(data)+1 > len(dst) {
+		dst[0] = 0
+		return -1
+	}
+	n := copy(dst, data)
+	dst[n] = 0
+	return C.int(n)
 }
 
 //export hanzo_ha_version
