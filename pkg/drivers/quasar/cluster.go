@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/k3s-io/kine/pkg/server"
@@ -19,6 +20,7 @@ type peerState struct {
 	revision        int64
 	lastEntryTerm   uint64
 	compactRevision int64
+	degraded        bool
 }
 
 // quasarCluster implements Quasar deterministic writer-pinning, Snowman-style
@@ -42,6 +44,7 @@ type quasarCluster struct {
 	alive            map[string]peerState
 	currentWriter    string
 	writerSyncedTerm uint64
+	degradedUntil    atomic.Int64
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
@@ -105,6 +108,36 @@ func (c *quasarCluster) Close() error {
 
 // ── Membership, Deterministic Writer-Pinning & Quorum Fencing ────────────────
 
+func (c *quasarCluster) slowDiskThreshold() time.Duration {
+	t := c.cfg.LeaseTimeout / 2
+	if t <= 0 {
+		return 250 * time.Millisecond
+	}
+	return t
+}
+
+func (c *quasarCluster) isSelfDegraded() bool {
+	if time.Now().UnixNano() < c.degradedUntil.Load() {
+		return true
+	}
+	if c.store != nil && c.store.wal != nil && c.store.wal.FsyncStalled(c.slowDiskThreshold()) {
+		return true
+	}
+	return false
+}
+
+func (c *quasarCluster) markSelfDegraded() {
+	cooldown := 4 * c.cfg.LeaseTimeout
+	if cooldown < time.Second {
+		cooldown = time.Second
+	}
+	c.degradedUntil.Store(time.Now().Add(cooldown).UnixNano())
+	c.mu.Lock()
+	c.writerSyncedTerm = 0
+	c.updateSelfAliveLocked()
+	c.mu.Unlock()
+}
+
 func (c *quasarCluster) updateSelfAliveLocked() {
 	term, rev, lastTerm, compactRev := c.store.Meta()
 	if term > c.term {
@@ -118,7 +151,37 @@ func (c *quasarCluster) updateSelfAliveLocked() {
 		revision:        rev,
 		lastEntryTerm:   lastTerm,
 		compactRevision: compactRev,
+		degraded:        c.isSelfDegraded(),
 	}
+}
+
+func (c *quasarCluster) selectWriterLocked(now time.Time) (aliveIDs []string, writerID string) {
+	aliveIDs = make([]string, 0, len(c.alive))
+	healthyIDs := make([]string, 0, len(c.alive))
+	selfDegraded := c.isSelfDegraded()
+
+	for id, st := range c.alive {
+		if id != c.cfg.NodeID && now.Sub(st.lastSeen) > c.cfg.LeaseTimeout {
+			continue
+		}
+		aliveIDs = append(aliveIDs, id)
+		degraded := st.degraded
+		if id == c.cfg.NodeID {
+			degraded = selfDegraded
+		}
+		if !degraded {
+			healthyIDs = append(healthyIDs, id)
+		}
+	}
+	if len(aliveIDs) == 0 {
+		aliveIDs = append(aliveIDs, c.cfg.NodeID)
+	}
+	sort.Strings(aliveIDs)
+	if len(healthyIDs) > 0 {
+		sort.Strings(healthyIDs)
+		return aliveIDs, healthyIDs[0]
+	}
+	return aliveIDs, aliveIDs[0]
 }
 
 func (c *quasarCluster) clusterRole() (hasQuorum bool, writerID string, writerAddr string, term uint64, aliveCount int) {
@@ -130,18 +193,7 @@ func (c *quasarCluster) clusterRole() (hasQuorum bool, writerID string, writerAd
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	now := time.Now()
-	ids := make([]string, 0, len(c.alive))
-	for id, st := range c.alive {
-		if id == c.cfg.NodeID || now.Sub(st.lastSeen) <= c.cfg.LeaseTimeout {
-			ids = append(ids, id)
-		}
-	}
-	if len(ids) == 0 {
-		ids = append(ids, c.cfg.NodeID)
-	}
-	sort.Strings(ids)
-	writerID = ids[0]
+	ids, writerID := c.selectWriterLocked(time.Now())
 	if st, ok := c.alive[writerID]; ok && st.addr != "" {
 		writerAddr = st.addr
 	} else if addr, ok := c.cfg.peerAddr(writerID); ok {
@@ -171,9 +223,11 @@ func (c *quasarCluster) ingestHeartbeat(msg heartbeatMsg) {
 		addr, _ = c.cfg.peerAddr(msg.NodeID)
 	}
 	c.mu.Lock()
+	var persistTerm uint64
 	if msg.Term > c.term {
 		c.term = msg.Term
 		c.store.SetTerm(msg.Term)
+		persistTerm = msg.Term
 	}
 	c.alive[msg.NodeID] = peerState{
 		id:              msg.NodeID,
@@ -183,8 +237,12 @@ func (c *quasarCluster) ingestHeartbeat(msg heartbeatMsg) {
 		revision:        msg.Revision,
 		lastEntryTerm:   msg.LastEntryTerm,
 		compactRevision: msg.CompactRevision,
+		degraded:        msg.Degraded,
 	}
 	c.mu.Unlock()
+	if persistTerm > 0 && !c.isSelfDegraded() {
+		_ = c.store.PersistTerm(persistTerm)
+	}
 }
 
 func (c *quasarCluster) heartbeatLoop() {
@@ -250,6 +308,7 @@ func (c *quasarCluster) probePeers() {
 		CompactRevision: localCompact,
 		WriterID:        writer,
 		AliveCount:      aliveCnt,
+		Degraded:        c.isSelfDegraded(),
 	}
 	payload := encodeHeartbeat(&reqMsg)
 
@@ -300,16 +359,16 @@ func (c *quasarCluster) probePeers() {
 	c.mu.Lock()
 	c.updateSelfAliveLocked()
 	now := time.Now()
-	var aliveIDs []string
+	aliveIDs, newWriter := c.selectWriterLocked(now)
 	var maxTerm uint64 = c.term
 	var bestPeer *peerState
+	var persistTerm uint64
 
 	_, curRev, curLastTerm, _ := c.store.Meta()
 	for id, st := range c.alive {
 		if id != c.cfg.NodeID && now.Sub(st.lastSeen) > c.cfg.LeaseTimeout {
 			continue
 		}
-		aliveIDs = append(aliveIDs, id)
 		if st.term > maxTerm {
 			maxTerm = st.term
 		}
@@ -324,11 +383,6 @@ func (c *quasarCluster) probePeers() {
 			}
 		}
 	}
-	sort.Strings(aliveIDs)
-	newWriter := c.cfg.NodeID
-	if len(aliveIDs) > 0 {
-		newWriter = aliveIDs[0]
-	}
 	if newWriter != c.currentWriter {
 		logrus.Infof("quasar[%s]: writer changed %q -> %q (alive=%v quorum=%d)",
 			c.cfg.NodeID, c.currentWriter, newWriter, aliveIDs, c.cfg.Quorum)
@@ -337,9 +391,13 @@ func (c *quasarCluster) probePeers() {
 			c.term = maxTerm + 1
 			c.store.SetTerm(c.term)
 			c.writerSyncedTerm = 0
+			persistTerm = c.term
 		}
 	}
 	c.mu.Unlock()
+	if persistTerm > 0 && !c.isSelfDegraded() {
+		_ = c.store.PersistTerm(persistTerm)
+	}
 
 	if bestPeer != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), c.cfg.RPCTimeout)
@@ -480,8 +538,18 @@ func (c *quasarCluster) ensureWriterSynced(ctx context.Context) (uint64, error) 
 		c.term = 1
 	}
 	c.store.SetTerm(c.term)
-	c.writerSyncedTerm = c.term
 	t := c.term
+	c.mu.Unlock()
+
+	if err := c.store.PersistTerm(t); err != nil {
+		c.markSelfDegraded()
+		return 0, server.ErrNoLeader
+	}
+
+	c.mu.Lock()
+	if c.term == t {
+		c.writerSyncedTerm = t
+	}
 	c.mu.Unlock()
 	return t, nil
 }
@@ -507,12 +575,14 @@ func (c *quasarCluster) replicateToQuorum(ctx context.Context, term uint64, prev
 		staleTerm uint64
 	}
 	resCh := make(chan repResult, len(remotes))
+	quorumDone := make(chan struct{})
+	defer close(quorumDone)
 
 	for _, p := range remotes {
 		go func(peer PeerInfo) {
 			rctx, cancel := context.WithTimeout(context.Background(), c.cfg.RPCTimeout)
 			defer cancel()
-			ok, staleTerm := c.replicateOnePeer(rctx, peer, term, prevRev, prevTerm, rec)
+			ok, staleTerm := c.replicateOnePeer(rctx, quorumDone, peer, term, prevRev, prevTerm, rec)
 			resCh <- repResult{ok: ok, staleTerm: staleTerm}
 		}(p)
 	}
@@ -547,12 +617,14 @@ func (c *quasarCluster) replicateToQuorum(ctx context.Context, term uint64, prev
 	return server.ErrNoLeader
 }
 
-func (c *quasarCluster) replicateOnePeer(ctx context.Context, peer PeerInfo, term uint64, prevRev int64, prevTerm uint64, rec walRecord) (bool, uint64) {
+func (c *quasarCluster) replicateOnePeer(ctx context.Context, quorumDone <-chan struct{}, peer PeerInfo, term uint64, prevRev int64, prevTerm uint64, rec walRecord) (bool, uint64) {
 	if sem, ok := c.peerRepSem[peer.ID]; ok {
 		if c.isPeerAlive(peer.ID) {
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
+			case <-quorumDone:
+				return false, 0
 			case <-ctx.Done():
 				return false, 0
 			}
@@ -672,6 +744,27 @@ func (c *quasarCluster) ensureLinearizableRead(ctx context.Context) error {
 		}
 
 		if writerID == c.cfg.NodeID {
+			c.mu.RLock()
+			synced := c.writerSyncedTerm != 0 && c.writerSyncedTerm == c.term
+			c.mu.RUnlock()
+			if synced {
+				return nil
+			}
+			c.writeMu.Lock()
+			_, err := c.ensureWriterSynced(ctx)
+			c.writeMu.Unlock()
+			if err != nil {
+				if errors.Is(err, server.ErrNoLeader) {
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(c.cfg.HeartbeatInterval / 2):
+						c.probePeers()
+						continue
+					}
+				}
+				return err
+			}
 			return nil
 		}
 
@@ -782,6 +875,7 @@ func (c *quasarCluster) handleHeartbeat(payload []byte) zapFrame {
 		CompactRevision: compactRev,
 		WriterID:        writer,
 		AliveCount:      aliveCnt,
+		Degraded:        c.isSelfDegraded(),
 	}
 	return zapFrame{Type: msgHeartbeatResp, Payload: encodeHeartbeat(&out)}
 }
@@ -847,6 +941,23 @@ func (c *quasarCluster) handleAppend(payload []byte) zapFrame {
 				Term:     localTerm,
 				Revision: 0,
 			}),
+		}
+	}
+	// Detect term conflict on any overlapping revision so diverged uncommitted
+	// tails are never silently skipped by idempotent CommitRecords.
+	for i := range req.Records {
+		r := &req.Records[i]
+		if r.Type == msgLogEntry && r.Revision <= localRev {
+			if existingTerm, ok := c.store.entryTermAt(r.Revision); ok && existingTerm != r.Term {
+				return zapFrame{
+					Type: msgAppendResp,
+					Payload: encodeAppendResp(&appendResp{
+						NeedSync: true,
+						Term:     localTerm,
+						Revision: 0,
+					}),
+				}
+			}
 		}
 	}
 
@@ -939,6 +1050,29 @@ func (c *quasarCluster) handleReadIndex() zapFrame {
 			}),
 		}
 	}
+
+	c.mu.RLock()
+	synced := c.writerSyncedTerm != 0 && c.writerSyncedTerm == c.term
+	c.mu.RUnlock()
+	if !synced {
+		ctx, cancel := context.WithTimeout(context.Background(), c.cfg.RPCTimeout)
+		c.writeMu.Lock()
+		newTerm, err := c.ensureWriterSynced(ctx)
+		c.writeMu.Unlock()
+		cancel()
+		if err != nil {
+			return zapFrame{
+				Type: msgReadIndexResp,
+				Payload: encodeReadIndexResp(&readIndexResp{
+					OK:       false,
+					Term:     term,
+					WriterID: writerID,
+				}),
+			}
+		}
+		term = newTerm
+	}
+
 	return zapFrame{
 		Type: msgReadIndexResp,
 		Payload: encodeReadIndexResp(&readIndexResp{

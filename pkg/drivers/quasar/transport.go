@@ -10,13 +10,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	zaptransport "zap-proto.io/go/transport"
 )
 
 // zapHandler handles an inbound ZAP peer request frame and returns a response frame.
 type zapHandler func(req zapFrame) zapFrame
 
-// zapTransport implements pure-TCP native ZAP binary framed RPC between Quasar
-// cluster peers — zero gRPC, zero protobuf.
+// zapTransport implements Pure-PQ mTLS 1.3 (TLS 1.3 + MLKEM1024 + ML-DSA-65)
+// native ZAP binary framed RPC between Quasar cluster peers — zero gRPC, zero protobuf.
 type zapTransport struct {
 	listenAddr string
 	serverTLS  *tls.Config
@@ -35,6 +37,8 @@ type zapTransport struct {
 	poolMu sync.Mutex
 	pools  map[string]*peerConnPool
 	reqSeq atomic.Uint32
+
+	lastPeerTLS atomic.Pointer[tls.ConnectionState]
 }
 
 const (
@@ -55,10 +59,19 @@ type peerConnPool struct {
 }
 
 func newZAPTransport(listenAddr string, serverTLS, clientTLS *tls.Config, rpcTimeout time.Duration, handler zapHandler) (*zapTransport, error) {
+	if serverTLS == nil || clientTLS == nil {
+		return nil, fmt.Errorf("quasar zap: Pure-PQ mTLS 1.3 config required: %w", zaptransport.ErrPurePQRequired)
+	}
+	if rpcTimeout <= 0 {
+		rpcTimeout = defaultRPCTimeout
+	}
+	pqServerTLS := zaptransport.PurePQTLSConfig(serverTLS)
+	pqClientTLS := zaptransport.PurePQTLSConfig(clientTLS)
+
 	t := &zapTransport{
 		listenAddr:  listenAddr,
-		serverTLS:   serverTLS,
-		clientTLS:   clientTLS,
+		serverTLS:   pqServerTLS,
+		clientTLS:   pqClientTLS,
 		rpcTimeout:  rpcTimeout,
 		handler:     handler,
 		closeCh:     make(chan struct{}),
@@ -67,14 +80,11 @@ func newZAPTransport(listenAddr string, serverTLS, clientTLS *tls.Config, rpcTim
 	}
 
 	if listenAddr != "" {
-		ln, err := net.Listen("tcp", listenAddr)
+		rawLn, err := net.Listen("tcp", listenAddr)
 		if err != nil {
 			return nil, fmt.Errorf("quasar zap listen %s: %w", listenAddr, err)
 		}
-		if serverTLS != nil {
-			ln = tls.NewListener(ln, serverTLS)
-		}
-		t.ln = ln
+		t.ln = zaptransport.WrapPurePQListener(rawLn, pqServerTLS)
 		t.wg.Add(1)
 		go t.acceptLoop()
 	}
@@ -90,6 +100,17 @@ func (t *zapTransport) Addr() string {
 	return t.ln.Addr().String()
 }
 
+// LastPeerTLSState returns the most recently verified Pure-PQ TLS connection
+// state negotiated on this transport, or nil if no peer handshake has occurred yet.
+func (t *zapTransport) LastPeerTLSState() *tls.ConnectionState {
+	st := t.lastPeerTLS.Load()
+	if st == nil {
+		return nil
+	}
+	cp := *st
+	return &cp
+}
+
 func (t *zapTransport) acceptLoop() {
 	defer t.wg.Done()
 	for {
@@ -99,11 +120,11 @@ func (t *zapTransport) acceptLoop() {
 			case <-t.closeCh:
 				return
 			default:
-				if ne, ok := err.(net.Error); ok && ne.Temporary() {
-					time.Sleep(10 * time.Millisecond)
-					continue
+				if errors.Is(err, net.ErrClosed) {
+					return
 				}
-				return
+				time.Sleep(10 * time.Millisecond)
+				continue
 			}
 		}
 		t.trackConn(conn)
@@ -129,9 +150,22 @@ func (t *zapTransport) serveConn(conn net.Conn) {
 	defer t.untrackConn(conn)
 	defer conn.Close()
 
-	if tc, ok := conn.(*net.TCPConn); ok {
-		_ = tc.SetNoDelay(true)
+	tc, ok := conn.(*tls.Conn)
+	if !ok {
+		return
 	}
+	hsCtx, hsCancel := context.WithTimeout(context.Background(), t.rpcTimeout)
+	err := tc.HandshakeContext(hsCtx)
+	hsCancel()
+	if err != nil {
+		return
+	}
+	st := tc.ConnectionState()
+	if err := zaptransport.VerifyPurePQTLSState(&st); err != nil {
+		return
+	}
+	stCopy := st
+	t.lastPeerTLS.Store(&stCopy)
 
 	br := bufio.NewReaderSize(conn, 64*1024)
 	for {
@@ -174,19 +208,31 @@ func (t *zapTransport) dial(ctx context.Context, addr string) (net.Conn, error) 
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
-	if t.clientTLS != nil {
-		tlsConn := tls.Client(conn, t.clientTLS)
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			_ = conn.Close()
-			return nil, err
+
+	cfg := t.clientTLS.Clone()
+	if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
+		if host, _, herr := net.SplitHostPort(addr); herr == nil {
+			cfg.ServerName = host
 		}
-		return tlsConn, nil
 	}
-	return conn, nil
+	tlsConn := tls.Client(conn, cfg)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	st := tlsConn.ConnectionState()
+	if err := zaptransport.VerifyPurePQTLSState(&st); err != nil {
+		_ = tlsConn.Close()
+		return nil, err
+	}
+	stCopy := st
+	t.lastPeerTLS.Store(&stCopy)
+	return tlsConn, nil
 }
 
 // Call sends a ZAP request frame to addr and waits for the matching response frame.
-// Reuses pooled TCP connections and transparently redials once if a pooled socket went stale.
+// Reuses pooled Pure-PQ mTLS 1.3 TCP connections and transparently redials once if
+// a pooled socket went stale.
 func (t *zapTransport) Call(ctx context.Context, addr string, msgType uint8, payload []byte) (zapFrame, error) {
 	select {
 	case <-t.closeCh:

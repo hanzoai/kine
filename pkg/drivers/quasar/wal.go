@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sirupsen/logrus"
 )
@@ -22,12 +23,14 @@ const (
 // Every record is protected by a ZAP1 header + IEEE CRC32 checksum. Partial or
 // corrupt trailing frames from an unclean shutdown are truncated on replay.
 type zapWAL struct {
-	mu         sync.Mutex
-	dir        string
-	path       string
-	file       *os.File
-	syncWrites bool
-	size       atomic.Int64
+	mu             sync.Mutex
+	dir            string
+	path           string
+	file           *os.File
+	syncWrites     bool
+	size           atomic.Int64
+	fsyncStartNano atomic.Int64
+	syncHook       atomic.Pointer[func() error]
 }
 
 // openWAL opens or creates kine.zap.log in dir and replays all valid frames to
@@ -74,7 +77,7 @@ replayLoop:
 
 		switch frame.Type {
 		case msgSnapshot:
-			snap, derr := decodeSnapshotPayload(frame.Payload)
+			snap, derr := decodeSnapshotFrame(frame)
 			if derr != nil {
 				logrus.Warnf("quasar wal: truncating corrupt snapshot frame at offset %d: %v", validOffset, derr)
 				if terr := f.Truncate(validOffset); terr != nil {
@@ -90,7 +93,7 @@ replayLoop:
 				_ = f.Close()
 				return nil, fmt.Errorf("quasar wal: replay snapshot: %w", err)
 			}
-		case msgLogEntry, msgCompact:
+		case msgLogEntry, msgCompact, msgTerm:
 			rec, derr := decodeWALRecord(frame)
 			if derr != nil {
 				logrus.Warnf("quasar wal: truncating corrupt record frame at offset %d: %v", validOffset, derr)
@@ -130,6 +133,43 @@ replayLoop:
 	return w, nil
 }
 
+// FsyncStalled reports whether an in-flight WAL fsync has been running longer
+// than threshold. Safe to call concurrently from heartbeat goroutines.
+func (w *zapWAL) FsyncStalled(threshold time.Duration) bool {
+	if threshold <= 0 {
+		return false
+	}
+	start := w.fsyncStartNano.Load()
+	if start == 0 {
+		return false
+	}
+	return time.Since(time.Unix(0, start)) >= threshold
+}
+
+// setSyncHook installs an optional test hook invoked before fsync.
+func (w *zapWAL) setSyncHook(fn func() error) {
+	if fn == nil {
+		w.syncHook.Store(nil)
+		return
+	}
+	w.syncHook.Store(&fn)
+}
+
+func (w *zapWAL) syncFile(f *os.File) error {
+	w.fsyncStartNano.Store(time.Now().UnixNano())
+	defer w.fsyncStartNano.Store(0)
+
+	if hook := w.syncHook.Load(); hook != nil {
+		if err := (*hook)(); err != nil {
+			return err
+		}
+	}
+	if w.syncWrites {
+		return f.Sync()
+	}
+	return nil
+}
+
 // Append writes one or more WAL records as ZAP frames and optionally fsyncs.
 func (w *zapWAL) Append(records ...walRecord) error {
 	if len(records) == 0 {
@@ -151,10 +191,8 @@ func (w *zapWAL) Append(records ...walRecord) error {
 		totalBytes += int64(n)
 	}
 
-	if w.syncWrites {
-		if err := w.file.Sync(); err != nil {
-			return fmt.Errorf("quasar wal: sync: %w", err)
-		}
+	if err := w.syncFile(w.file); err != nil {
+		return fmt.Errorf("quasar wal: sync: %w", err)
 	}
 	w.size.Add(totalBytes)
 	return nil
@@ -175,22 +213,17 @@ func (w *zapWAL) RewriteSnapshot(snap *snapshotData) error {
 		return fmt.Errorf("quasar wal: open tmp snapshot: %w", err)
 	}
 
-	frame := zapFrame{
-		Type:    msgSnapshot,
-		Payload: encodeSnapshotPayload(snap),
-	}
+	frame := encodeSnapshotFrame(snap)
 	n, err := writeFrame(tmpFile, frame)
 	if err != nil {
 		_ = tmpFile.Close()
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("quasar wal: write snapshot frame: %w", err)
 	}
-	if w.syncWrites {
-		if err := tmpFile.Sync(); err != nil {
-			_ = tmpFile.Close()
-			_ = os.Remove(tmpPath)
-			return fmt.Errorf("quasar wal: sync tmp snapshot: %w", err)
-		}
+	if err := w.syncFile(tmpFile); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("quasar wal: sync tmp snapshot: %w", err)
 	}
 	if err := tmpFile.Close(); err != nil {
 		_ = os.Remove(tmpPath)
@@ -204,6 +237,14 @@ func (w *zapWAL) RewriteSnapshot(snap *snapshotData) error {
 	w.file = nil
 
 	if err := os.Rename(tmpPath, w.path); err != nil {
+		// Reopen the existing WAL so the store remains usable if rename failed.
+		if reopened, rerr := os.OpenFile(w.path, os.O_RDWR, 0o600); rerr == nil {
+			if _, serr := reopened.Seek(0, io.SeekEnd); serr == nil {
+				w.file = reopened
+			} else {
+				_ = reopened.Close()
+			}
+		}
 		return fmt.Errorf("quasar wal: rename snapshot: %w", err)
 	}
 	if w.syncWrites {

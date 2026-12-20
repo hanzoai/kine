@@ -2,6 +2,7 @@ package quasar
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"sync"
@@ -72,19 +73,51 @@ func Open(ctx context.Context, cfg *Config) (*Backend, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	store, err := openMVCCStore(cfg.DataDir, cfg.SyncWrites)
+	cfgCopy := *cfg
+	if cfgCopy.HeartbeatInterval <= 0 {
+		cfgCopy.HeartbeatInterval = defaultHeartbeatInterval
+	}
+	if cfgCopy.LeaseTimeout <= 0 {
+		cfgCopy.LeaseTimeout = 6 * cfgCopy.HeartbeatInterval
+	}
+	if cfgCopy.RPCTimeout <= 0 {
+		cfgCopy.RPCTimeout = defaultRPCTimeout
+	}
+	if cfgCopy.CompactTimeout <= 0 {
+		cfgCopy.CompactTimeout = defaultCompactTimeout
+	}
+	if cfgCopy.CompactMinRetain == 0 {
+		cfgCopy.CompactMinRetain = defaultCompactMinRetain
+	}
+	if cfgCopy.MaxWALBytes == 0 {
+		cfgCopy.MaxWALBytes = defaultMaxWALBytes
+	}
+	if cfgCopy.isClustered() && cfgCopy.ServerTLS == nil && cfgCopy.ClientTLS == nil {
+		srvTLS, cliTLS, err := buildPeerPurePQTLS(
+			"", "", "", false,
+			cfgCopy.DataDir, cfgCopy.NodeID, cfgCopy.AdvertiseAddr,
+			true,
+		)
+		if err != nil {
+			return nil, err
+		}
+		cfgCopy.ServerTLS = srvTLS
+		cfgCopy.ClientTLS = cliTLS
+	}
+
+	store, err := openMVCCStore(cfgCopy.DataDir, cfgCopy.SyncWrites)
 	if err != nil {
 		return nil, err
 	}
 
 	b := &Backend{
-		cfg:    cfg,
+		cfg:    &cfgCopy,
 		store:  store,
 		ctx:    ctx,
 		closed: make(chan struct{}),
 	}
 
-	cluster, err := newQuasarCluster(cfg, store, b)
+	cluster, err := newQuasarCluster(&cfgCopy, store, b)
 	if err != nil {
 		_ = store.Close()
 		return nil, err
@@ -118,8 +151,18 @@ func (b *Backend) ClusterStatus() (nodeID, writerID string, hasQuorum bool, term
 	return b.cfg.NodeID, writerID, hasQuorum, term, b.store.CurrentRevision()
 }
 
-// Start waits for cluster quorum (when clustered), seeds /registry/health on
-// fresh datastores, and launches the TTL lease expiration worker.
+// PeerTLSState returns the most recently verified Pure-PQ TLS 1.3 connection
+// state negotiated on the peer ZAP transport, or nil in single-node mode.
+func (b *Backend) PeerTLSState() *tls.ConnectionState {
+	if b.cluster == nil || b.cluster.transport == nil {
+		return nil
+	}
+	return b.cluster.transport.LastPeerTLSState()
+}
+
+// Start waits for cluster quorum (when clustered), catches up to the committed
+// revision, seeds /registry/health on fresh datastores, and launches TTL and
+// WAL compaction workers.
 func (b *Backend) Start(ctx context.Context) error {
 	b.ctxMu.Lock()
 	b.ctx = ctx
@@ -143,6 +186,9 @@ func (b *Backend) Start(ctx context.Context) error {
 			case <-time.After(b.cfg.HeartbeatInterval):
 			}
 		}
+		// Ensure this node catches up to the cluster's committed revision before
+		// checking CurrentRevision() == 0 or serving Kubernetes reads/watches.
+		_ = b.cluster.ensureLinearizableRead(ctx)
 	}
 
 	// Seed /registry/health on a brand-new datastore (matching memory/t4 rev=2
@@ -159,7 +205,67 @@ func (b *Backend) Start(ctx context.Context) error {
 	}
 
 	go ttl.Run(ctx, b)
+	if b.cfg.CompactInterval > 0 || b.cfg.MaxWALBytes > 0 {
+		go b.compactLoop(ctx)
+	}
 	return nil
+}
+
+// compactLoop bounds WAL disk usage by periodically compacting when
+// CompactInterval > 0 or whenever kine.zap.log exceeds MaxWALBytes.
+func (b *Backend) compactLoop(ctx context.Context) {
+	interval := b.cfg.CompactInterval
+	if interval <= 0 {
+		// Poll WAL size every 30s (or faster in tests with small MaxWALBytes).
+		interval = 30 * time.Second
+		if b.cfg.MaxWALBytes > 0 && b.cfg.MaxWALBytes < 1<<20 {
+			interval = 100 * time.Millisecond
+		}
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-b.closed:
+			return
+		case <-ticker.C:
+			b.maybeAutoCompact(ctx)
+		}
+	}
+}
+
+func (b *Backend) maybeAutoCompact(ctx context.Context) {
+	if b.cfg.isClustered() {
+		hasQuorum, writerID, _, _, _ := b.cluster.clusterRole()
+		if !hasQuorum || writerID != b.cfg.NodeID {
+			return
+		}
+	}
+
+	curRev := b.store.CurrentRevision()
+	compactRev := b.store.CompactRevision()
+	retain := b.cfg.CompactMinRetain
+	if retain < 0 {
+		retain = 0
+	}
+	target := curRev - retain
+	if target <= compactRev || target <= 0 {
+		return
+	}
+
+	sizeTriggered := b.cfg.MaxWALBytes > 0 && b.store.DbSize() >= b.cfg.MaxWALBytes
+	if b.cfg.CompactInterval <= 0 && !sizeTriggered {
+		return
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, b.cfg.CompactTimeout)
+	defer cancel()
+	if _, err := b.Compact(cctx, target); err != nil && !errors.Is(err, server.ErrCompacted) && !errors.Is(err, context.Canceled) {
+		logrus.Warnf("quasar[%s]: auto-compact to rev %d failed: %v", b.cfg.NodeID, target, err)
+	}
 }
 
 func (b *Backend) watchContext() context.Context {
@@ -299,10 +405,19 @@ func (b *Backend) writerCreate(ctx context.Context, key string, value []byte, le
 	if err := b.cluster.replicateToQuorum(ctx, term, prevRev, prevTerm, rec); err != nil {
 		return prevRev, errors.Is(err, server.ErrNoLeader), err
 	}
-	if err := b.store.CommitRecords(rec); err != nil {
+	if err := b.commitWriterRecord(rec); err != nil {
 		return prevRev, false, err
 	}
 	return rec.Revision, false, nil
+}
+
+func (b *Backend) commitWriterRecord(rec walRecord) error {
+	start := time.Now()
+	err := b.store.CommitRecords(rec)
+	if err != nil || time.Since(start) >= b.cluster.slowDiskThreshold() {
+		b.cluster.markSelfDegraded()
+	}
+	return err
 }
 
 func (b *Backend) Update(ctx context.Context, key string, value []byte, revision, lease int64) (int64, *server.KeyValue, bool, error) {
@@ -384,7 +499,7 @@ func (b *Backend) writerUpdate(ctx context.Context, key string, value []byte, re
 	if err := b.cluster.replicateToQuorum(ctx, term, prevRev, prevTerm, rec); err != nil {
 		return prevRev, nil, false, errors.Is(err, server.ErrNoLeader), err
 	}
-	if err := b.store.CommitRecords(rec); err != nil {
+	if err := b.commitWriterRecord(rec); err != nil {
 		return prevRev, nil, false, false, err
 	}
 	return rec.Revision, kv, true, false, nil
@@ -467,7 +582,7 @@ func (b *Backend) writerDelete(ctx context.Context, key string, revision int64) 
 	if err := b.cluster.replicateToQuorum(ctx, term, prevRev, prevTerm, rec); err != nil {
 		return prevRev, nil, false, errors.Is(err, server.ErrNoLeader), err
 	}
-	if err := b.store.CommitRecords(rec); err != nil {
+	if err := b.commitWriterRecord(rec); err != nil {
 		return prevRev, nil, false, false, err
 	}
 	return rec.Revision, kv, true, false, nil
@@ -549,7 +664,7 @@ func (b *Backend) writerCompact(ctx context.Context, revision int64) (int64, boo
 	if err := b.cluster.replicateToQuorum(ctx, term, curRev, prevTerm, rec); err != nil {
 		return 0, errors.Is(err, server.ErrNoLeader), err
 	}
-	if err := b.store.CommitRecords(rec); err != nil {
+	if err := b.commitWriterRecord(rec); err != nil {
 		return 0, false, err
 	}
 	return curRev, false, nil
@@ -585,7 +700,15 @@ func (b *Backend) Watch(ctx context.Context, revision int64) server.WatchResult 
 	// or from a revision ahead of the local replica so K8s cacher / WatchList
 	// never hits "Too large resource version" or stalls waiting for bookmarks.
 	if b.cfg.isClustered() && (revision == 0 || revision > b.store.CurrentRevision()) {
-		_ = b.cluster.ensureLinearizableRead(ctx)
+		if lerr := b.cluster.ensureLinearizableRead(ctx); lerr != nil {
+			if !errors.Is(lerr, context.Canceled) {
+				errc <- lerr
+			}
+			cancel()
+			close(result)
+			wr.CurrentRevision = b.store.CurrentRevision()
+			return wr
+		}
 	}
 
 	var batch server.EventBatch
@@ -619,8 +742,15 @@ func (b *Backend) Watch(ctx context.Context, revision int64) server.WatchResult 
 		defer cancel()
 		defer close(result)
 		for i := range readChan {
+			filtered := i.After(rev)
+			if len(filtered.Events) == 0 && filtered.CurrentRev <= rev {
+				continue
+			}
+			if filtered.CurrentRev > rev {
+				rev = filtered.CurrentRev
+			}
 			select {
-			case result <- i.After(rev):
+			case result <- filtered:
 			case <-ctx.Done():
 				return
 			}
