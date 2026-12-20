@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"sync"
 
 	"github.com/k3s-io/kine/pkg/server"
+	"github.com/klauspost/compress/zstd"
 )
 
 // Native ZAP binary framed envelope used both for on-disk WAL/snapshot records
@@ -24,9 +26,11 @@ import (
 //	[16:20] CRC32       = IEEE CRC32 over header[4:16] + payload
 //	[20:..] Payload     = PayloadLen bytes
 const (
-	zapHeaderSize = 20
-	zapVersion    = 1
-	maxFrameSize  = 64 * 1024 * 1024 // 64 MiB
+	zapHeaderSize       = 20
+	zapVersion          = 1
+	maxFrameSize        = 512 * 1024 * 1024 // 512 MiB
+	frameFlagZstd       = uint16(1 << 0)
+	zstdCompressMinSize = 4096
 )
 
 var zapMagic = [4]byte{'Z', 'A', 'P', '1'}
@@ -45,6 +49,7 @@ const (
 	msgLogEntry uint8 = 0x01
 	msgCompact  uint8 = 0x02
 	msgSnapshot uint8 = 0x03
+	msgTerm     uint8 = 0x04
 
 	// Peer-to-peer Quasar TCP RPC types.
 	msgHeartbeatReq    uint8 = 0x10
@@ -356,6 +361,10 @@ func encodeWALRecord(rec *walRecord) zapFrame {
 		w.i64(rec.CompactRevision)
 		w.i64(rec.Revision)
 		return zapFrame{Type: msgCompact, Payload: w.buf}
+	case msgTerm:
+		w := newBinWriter(8)
+		w.u64(rec.Term)
+		return zapFrame{Type: msgTerm, Payload: w.buf}
 	default:
 		w := newBinWriter(64 + len(rec.Key) + len(rec.Value))
 		writeEntryPayload(w, rec)
@@ -379,6 +388,14 @@ func decodeWALRecord(f zapFrame) (walRecord, error) {
 			return rec, err
 		}
 		if rec.Revision, err = r.i64(); err != nil {
+			return rec, err
+		}
+		return rec, nil
+	case msgTerm:
+		var rec walRecord
+		rec.Type = msgTerm
+		var err error
+		if rec.Term, err = r.u64(); err != nil {
 			return rec, err
 		}
 		return rec, nil
@@ -454,6 +471,56 @@ func decodeSnapshotPayload(payload []byte) (*snapshotData, error) {
 	return snap, nil
 }
 
+var (
+	zstdOnce sync.Once
+	zstdEnc  *zstd.Encoder
+	zstdDec  *zstd.Decoder
+)
+
+func initZstd() {
+	zstdOnce.Do(func() {
+		zstdEnc, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+		zstdDec, _ = zstd.NewReader(nil, zstd.WithDecoderMaxMemory(maxFrameSize))
+	})
+}
+
+func encodeSnapshotFrame(snap *snapshotData) zapFrame {
+	raw := encodeSnapshotPayload(snap)
+	if len(raw) >= zstdCompressMinSize {
+		initZstd()
+		if zstdEnc != nil {
+			compressed := zstdEnc.EncodeAll(raw, make([]byte, 0, len(raw)/2))
+			if len(compressed) < len(raw) {
+				return zapFrame{
+					Type:    msgSnapshot,
+					Flags:   frameFlagZstd,
+					Payload: compressed,
+				}
+			}
+		}
+	}
+	return zapFrame{
+		Type:    msgSnapshot,
+		Payload: raw,
+	}
+}
+
+func decodeSnapshotFrame(f zapFrame) (*snapshotData, error) {
+	payload := f.Payload
+	if f.Flags&frameFlagZstd != 0 {
+		initZstd()
+		if zstdDec == nil {
+			return nil, errors.New("zap: zstd decoder unavailable")
+		}
+		var err error
+		payload, err = zstdDec.DecodeAll(payload, nil)
+		if err != nil {
+			return nil, fmt.Errorf("zap: decompress snapshot: %w", err)
+		}
+	}
+	return decodeSnapshotPayload(payload)
+}
+
 // ── Peer RPC Payloads ────────────────────────────────────────────────────────
 
 type heartbeatMsg struct {
@@ -465,10 +532,11 @@ type heartbeatMsg struct {
 	CompactRevision int64
 	WriterID        string
 	AliveCount      uint32
+	Degraded        bool
 }
 
 func encodeHeartbeat(m *heartbeatMsg) []byte {
-	w := newBinWriter(64 + len(m.NodeID) + len(m.Addr) + len(m.WriterID))
+	w := newBinWriter(65 + len(m.NodeID) + len(m.Addr) + len(m.WriterID))
 	w.str(m.NodeID)
 	w.str(m.Addr)
 	w.u64(m.Term)
@@ -477,6 +545,7 @@ func encodeHeartbeat(m *heartbeatMsg) []byte {
 	w.i64(m.CompactRevision)
 	w.str(m.WriterID)
 	w.u32(m.AliveCount)
+	w.bool(m.Degraded)
 	return w.buf
 }
 
@@ -507,6 +576,11 @@ func decodeHeartbeat(b []byte) (heartbeatMsg, error) {
 	}
 	if m.AliveCount, err = r.u32(); err != nil {
 		return m, err
+	}
+	if r.off < len(r.b) {
+		if m.Degraded, err = r.bool(); err != nil {
+			return m, err
+		}
 	}
 	return m, nil
 }

@@ -59,10 +59,12 @@ func (l *LimitedServer) delete(ctx context.Context, key string, revision int64, 
 		}, nil
 	}
 
-	if prevKV {
-		rev, kv, err = l.backend.Get(ctx, kv.Key, kv.ModRevision-1, false)
-		if err != nil {
-			return nil, err
+	if prevKV && kv != nil {
+		if kv.ModRevision == rev {
+			_, kv, err = l.backend.Get(ctx, kv.Key, rev-1, false)
+			if err != nil {
+				return nil, err
+			}
 		}
 		kvs = toKVs(kv)
 	}

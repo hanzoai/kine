@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -58,6 +59,12 @@ func (e *entry) toWALRecord() walRecord {
 type keyString string
 
 func (k keyString) InRange(key, end string) bool {
+	if key == "" && end == "" {
+		return true
+	}
+	if end == "\x00" {
+		return string(k) >= key
+	}
 	return key == "" || (end != "" && string(k) >= key && string(k) < end) || string(k) == key
 }
 
@@ -69,6 +76,7 @@ type mvccStore struct {
 	currentRevision atomic.Int64
 	compactRevision atomic.Int64
 	term            atomic.Uint64
+	persistedTerm   atomic.Uint64
 	lastEntryTerm   atomic.Uint64
 
 	log  []*entry
@@ -111,6 +119,10 @@ func (s *mvccStore) CurrentRevision() int64 {
 	return s.currentRevision.Load()
 }
 
+func (s *mvccStore) CompactRevision() int64 {
+	return s.compactRevision.Load()
+}
+
 func (s *mvccStore) Meta() (term uint64, rev int64, lastEntryTerm uint64, compactRev int64) {
 	return s.term.Load(), s.currentRevision.Load(), s.lastEntryTerm.Load(), s.compactRevision.Load()
 }
@@ -125,6 +137,42 @@ func (s *mvccStore) SetTerm(term uint64) {
 			return
 		}
 	}
+}
+
+// PersistTerm advances the in-memory term and durably appends a msgTerm record
+// to the WAL when term exceeds the last persisted term so fenced epochs survive
+// crash-restart.
+func (s *mvccStore) PersistTerm(term uint64) error {
+	s.SetTerm(term)
+	if term <= s.persistedTerm.Load() || s.wal == nil {
+		return nil
+	}
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
+	if term <= s.persistedTerm.Load() {
+		return nil
+	}
+	if err := s.wal.Append(walRecord{Type: msgTerm, Term: term}); err != nil {
+		return err
+	}
+	s.persistedTerm.Store(term)
+	return nil
+}
+
+// entryTermAt reports the recorded term for revision rev if present in the dense log.
+func (s *mvccStore) entryTermAt(rev int64) (uint64, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.log) == 0 {
+		return 0, false
+	}
+	idx := sort.Search(len(s.log), func(i int) bool {
+		return s.log[i].revision >= rev
+	})
+	if idx < len(s.log) && s.log[idx].revision == rev {
+		return s.log[idx].term, true
+	}
+	return 0, false
 }
 
 func (s *mvccStore) broadcast() {
@@ -150,7 +198,12 @@ func (s *mvccStore) replaySnapshot(snap *snapshotData) error {
 
 func (s *mvccStore) replayRecord(rec walRecord) error {
 	s.SetTerm(rec.Term)
+	if rec.Term > s.persistedTerm.Load() {
+		s.persistedTerm.Store(rec.Term)
+	}
 	switch rec.Type {
+	case msgTerm:
+		return nil
 	case msgLogEntry:
 		cur := s.currentRevision.Load()
 		if rec.Revision <= cur {
@@ -175,6 +228,9 @@ func (s *mvccStore) loadSnapshotLocked(snap *snapshotData) {
 	s.keys = btree.NewMap[string, []*entry](0)
 	s.log = nil
 	s.SetTerm(snap.Term)
+	if snap.Term > s.persistedTerm.Load() {
+		s.persistedTerm.Store(snap.Term)
+	}
 	s.compactRevision.Store(snap.CompactRevision)
 	s.currentRevision.Store(snap.CurrentRevision)
 	s.lastEntryTerm.Store(snap.LastEntryTerm)
@@ -380,6 +436,11 @@ func (s *mvccStore) CommitRecords(records ...walRecord) error {
 	if err := s.wal.Append(toApply...); err != nil {
 		return err
 	}
+	for i := range toApply {
+		if t := toApply[i].Term; t > s.persistedTerm.Load() {
+			s.persistedTerm.Store(t)
+		}
+	}
 
 	var appliedEntry bool
 	var compactSnap *snapshotData
@@ -480,31 +541,32 @@ func (s *mvccStore) applyCompactLocked(revision int64) {
 		s.keys.Delete(k)
 	}
 
-	idx, err := s.logIndexAfterLocked(revision)
-	if err == nil {
-		if cut := idx - 1; cut > 0 && cut <= len(s.log) {
-			s.log = slices.Delete(s.log, 0, cut)
-		}
+	cut := sort.Search(len(s.log), func(i int) bool {
+		return s.log[i].revision >= revision
+	})
+	if cut > 0 && cut <= len(s.log) {
+		s.log = slices.Delete(s.log, 0, cut)
 	}
 	s.compactRevision.Store(revision)
 }
 
 func (s *mvccStore) buildSnapshotLocked() *snapshotData {
 	compactRev := s.compactRevision.Load()
+	curRev := s.currentRevision.Load()
 	snap := &snapshotData{
 		Term:            s.term.Load(),
 		CompactRevision: compactRev,
-		CurrentRevision: s.currentRevision.Load(),
+		CurrentRevision: curRev,
 		LastEntryTerm:   s.lastEntryTerm.Load(),
 	}
 
-	logStartRev := compactRev
-	if logStartRev == 0 {
-		logStartRev = 1
+	logStartRev := curRev + 1
+	if len(s.log) > 0 {
+		logStartRev = s.log[0].revision
 	}
 
-	// Collect floor entries strictly older than the dense log's start revision.
-	if compactRev > 0 {
+	// Collect floor entries strictly older than the retained log's start revision.
+	if compactRev > 0 || len(s.log) == 0 {
 		s.keys.Scan(func(_ string, hist []*entry) bool {
 			for _, e := range hist {
 				if e.revision < logStartRev {
@@ -592,13 +654,15 @@ func (s *mvccStore) atRevisionLocked(key string, revision int64) *entry {
 
 func (s *mvccStore) logIndexAfterLocked(rev int64) (int, error) {
 	compactRev := s.compactRevision.Load()
-	if compactRev != 0 {
-		rev -= compactRev - 1
+	if compactRev != 0 && rev < compactRev-1 {
+		return 0, server.ErrCompacted
 	}
 	if rev < 0 {
 		return 0, server.ErrCompacted
 	}
-	return int(rev), nil
+	return sort.Search(len(s.log), func(i int) bool {
+		return s.log[i].revision > rev
+	}), nil
 }
 
 func (s *mvccStore) List(key, end string, limit, revision int64, keysOnly bool) (int64, []*server.KeyValue, error) {

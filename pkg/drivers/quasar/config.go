@@ -2,8 +2,6 @@ package quasar
 
 import (
 	"crypto/tls"
-	"crypto/x509"
-	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -19,6 +17,9 @@ const (
 	defaultDataDir           = "db/quasar"
 	defaultHeartbeatInterval = 500 * time.Millisecond
 	defaultRPCTimeout        = 5 * time.Second
+	defaultCompactTimeout    = 10 * time.Second
+	defaultCompactMinRetain  = 1000
+	defaultMaxWALBytes       = 256 << 20 // 256 MiB WAL compaction ceiling
 )
 
 // PeerInfo identifies a Quasar cluster peer by its stable NodeID and ZAP TCP address.
@@ -39,6 +40,10 @@ type Config struct {
 	LeaseTimeout      time.Duration
 	RPCTimeout        time.Duration
 	SyncWrites        bool
+	CompactInterval   time.Duration
+	CompactTimeout    time.Duration
+	CompactMinRetain  int64
+	MaxWALBytes       int64
 	ServerTLS         *tls.Config
 	ClientTLS         *tls.Config
 }
@@ -175,11 +180,71 @@ func parseConfig(cfg *drivers.Config) (*Config, error) {
 		syncWrites = b
 	}
 
-	serverTLS, clientTLS, err := buildPeerTLS(
-		cfg.BackendTLSConfig.CertFile,
-		cfg.BackendTLSConfig.KeyFile,
-		cfg.BackendTLSConfig.CAFile,
+	compactInterval := cfg.CompactInterval
+	if v := strings.TrimSpace(q.Get("compact-interval")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 0 {
+			return nil, fmt.Errorf("quasar: invalid compact-interval %q", v)
+		}
+		compactInterval = d
+	}
+
+	compactTimeout := cfg.CompactTimeout
+	if compactTimeout <= 0 {
+		compactTimeout = defaultCompactTimeout
+	}
+	if v := strings.TrimSpace(q.Get("compact-timeout")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			return nil, fmt.Errorf("quasar: invalid compact-timeout %q", v)
+		}
+		compactTimeout = d
+	}
+
+	compactMinRetain := cfg.CompactMinRetain
+	if compactMinRetain <= 0 {
+		compactMinRetain = defaultCompactMinRetain
+	}
+	if v := strings.TrimSpace(q.Get("compact-min-retain")); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("quasar: invalid compact-min-retain %q", v)
+		}
+		compactMinRetain = n
+	}
+
+	maxWALBytes := int64(defaultMaxWALBytes)
+	if v := strings.TrimSpace(q.Get("max-wal-bytes")); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("quasar: invalid max-wal-bytes %q", v)
+		}
+		maxWALBytes = n
+	}
+
+	certFile := strings.TrimSpace(q.Get("peer-cert"))
+	if certFile == "" {
+		certFile = cfg.BackendTLSConfig.CertFile
+	}
+	keyFile := strings.TrimSpace(q.Get("peer-key"))
+	if keyFile == "" {
+		keyFile = cfg.BackendTLSConfig.KeyFile
+	}
+	caFile := strings.TrimSpace(q.Get("peer-ca"))
+	if caFile == "" {
+		caFile = cfg.BackendTLSConfig.CAFile
+	}
+
+	clustered := len(peers) > 1 || listenAddr != ""
+	serverTLS, clientTLS, err := buildPeerPurePQTLS(
+		certFile,
+		keyFile,
+		caFile,
 		cfg.BackendTLSConfig.SkipVerify,
+		dataDir,
+		nodeID,
+		advertiseAddr,
+		clustered,
 	)
 	if err != nil {
 		return nil, err
@@ -196,6 +261,10 @@ func parseConfig(cfg *drivers.Config) (*Config, error) {
 		LeaseTimeout:      leaseTimeout,
 		RPCTimeout:        rpcTimeout,
 		SyncWrites:        syncWrites,
+		CompactInterval:   compactInterval,
+		CompactTimeout:    compactTimeout,
+		CompactMinRetain:  compactMinRetain,
+		MaxWALBytes:       maxWALBytes,
 		ServerTLS:         serverTLS,
 		ClientTLS:         clientTLS,
 	}, nil
@@ -222,43 +291,4 @@ func (c *Config) peerAddr(id string) (string, bool) {
 		}
 	}
 	return "", false
-}
-
-func buildPeerTLS(certFile, keyFile, caFile string, skipVerify bool) (*tls.Config, *tls.Config, error) {
-	if certFile == "" && keyFile == "" && caFile == "" {
-		return nil, nil, nil
-	}
-	if certFile == "" || keyFile == "" || caFile == "" {
-		return nil, nil, errors.New("quasar: peer TLS requires cert-file, key-file, and ca-file together")
-	}
-
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
-	if err != nil {
-		return nil, nil, fmt.Errorf("quasar: load peer TLS keypair: %w", err)
-	}
-	caPEM, err := os.ReadFile(caFile)
-	if err != nil {
-		return nil, nil, fmt.Errorf("quasar: read peer CA: %w", err)
-	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(caPEM) {
-		return nil, nil, fmt.Errorf("quasar: peer CA %s contains no valid certificates", caFile)
-	}
-
-	serverCfg := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		ClientCAs:    pool,
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-		MinVersion:   tls.VersionTLS12,
-	}
-	clientCfg := &tls.Config{
-		Certificates:       []tls.Certificate{cert},
-		RootCAs:            pool,
-		InsecureSkipVerify: skipVerify,
-		MinVersion:         tls.VersionTLS12,
-	}
-	if skipVerify {
-		serverCfg.ClientAuth = tls.RequestClientCert
-	}
-	return serverCfg, clientCfg, nil
 }
