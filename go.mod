@@ -1,6 +1,6 @@
 module github.com/k3s-io/kine
 
-go 1.26.5
+go 1.27.1
 
 require (
 	github.com/Rican7/retry v0.3.1
